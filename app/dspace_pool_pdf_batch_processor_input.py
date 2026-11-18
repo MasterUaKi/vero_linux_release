@@ -1,21 +1,16 @@
 # ==============================================================================
-# Script Name: dspace_pool_pdf_batch_processor_input.py
-# Version:     4.22.0
-# Date:        2026-11-02
+# File Name:   dspace_pool_pdf_batch_processor_input.py
+# Version:     4.23.0
+# Date:        2026-11-18
 # Author:      Oleh Riabtsev / AI Assistant
-# Description: Continuous Daemon Mode with dual-level status resolution:
-#              - Preserves all legacy logic, workflows, mappings, and fallbacks.
-#              - Integrated item_uuid forwarding into search_antrag_files_in_d3
-#                across Phase 1 and Phase 2, ensuring Meldebogen PDF (T000054276)
-#                is reliably retrieved and matched by UUID.
-#              - Prioritizes specific document status in folder /009 (Praesidium_Ja)
-#                for Application with graceful Akte-level fallback.
-#              - Funding status (Kostenstelle_vergeben, Fonds, Finanzstelle) is
-#                resolved from the specific document inside folder /002.
-#              - Parallel extraction and recording of both 'Fonds' and 'Finanzstelle'
-#                into repeatable DSpace-CRIS CERIF field 'oairecerif.internalid'.
-#              - Automatic JSON-Patch append (/metadata/<field>/-) ensuring
-#                persistence of place 0 and place 1 in PostgreSQL.
+# Description: DE: Kontinuierlicher Hintergrunddienst (Daemon) für die Integration
+#                  zwischen DSpace-CRIS (VeRO) und d.3 DMS. Unterstützt OIDC-Token
+#                  (bot_token), konfigurierbare Statuslisten, Ordnernamen und
+#                  Metadatenfelder aus config.cfg.
+#              EN: Continuous Daemon Mode for DSpace-CRIS (VeRO) <-> d.3 DMS
+#                  integration. Supports OIDC Personal Access Token (bot_token),
+#                  configurable approval/rejection status lists, folder names,
+#                  and DSpace/d.3 metadata fields from config.cfg.
 # ==============================================================================
 
 import json
@@ -30,11 +25,20 @@ from config_loader import (
     DSPACE_BASE_URL,
     BOT_EMAIL,
     BOT_PASSWORD,
+    BOT_TOKEN,
+    DSPACE_INTERNALID_FIELD,
+    DSPACE_PARENT_APP_FIELDS,
+    DSPACE_FUNDING_DETECTION_FIELDS,
     D3_URL,
     D3_API_KEY,
     D3_REPO_ID,
     D3_FOLDER_APPLICATION,
+    D3_FOLDER_APPLICATION_NAME,
     D3_FOLDER_FUNDING,
+    D3_FOLDER_FUNDING_NAME,
+    D3_FIELD_VERO_STATUS,
+    D3_APPROVAL_STATUSES,
+    D3_REJECTION_STATUSES,
     T_DRIVE_DIR,
     POLL_INTERVAL_SECONDS,
     LOG_DIR,
@@ -54,11 +58,12 @@ from d3_dspace_status_checker import (
     get_details_from_d3_object
 )
 
-# Официальное повторяющееся поле CERIF / DSpace-CRIS для Fonds и Finanzstelle SAP
-TARGET_DSPACE_INTERNALID_FIELD = "oairecerif.internalid"
-
 
 def setup_logging():
+    """
+    DE: Konfiguriert rotierende Dateiprotokolle und Konsolenausgabe.
+    EN: Configures midnight-rotating file logs and console stream logging.
+    """
     if not os.path.exists(LOG_DIR):
         os.makedirs(LOG_DIR)
 
@@ -87,7 +92,10 @@ def setup_logging():
 
 
 def build_dspace_url(base_url: str, endpoint: str) -> str:
-    """Формирует корректный URL эндпоинта DSpace REST API без дублирования /server/api."""
+    """
+    DE: Erstellt eine gültige DSpace-REST-API-URL ohne doppeltes /server/api.
+    EN: Builds a valid DSpace REST API endpoint URL without duplicating /server/api.
+    """
     b = str(base_url).rstrip("/")
     ep = str(endpoint).strip("/")
 
@@ -113,15 +121,17 @@ def build_dspace_url(base_url: str, endpoint: str) -> str:
 
 def get_akte_status_in_d3(d3_client: D3DMSClient, location_url: str) -> str:
     """
-    Извлекает статус согласования (поле 515) непосредственно с уровня Акты (Drittmittelakte).
-    Используется как запасной вариант для сущности Application, если статус на документе не найден.
+    DE: Liest den Genehmigungsstatus (konfiguriertes Feld vero_status / 515) direkt von der Akte.
+        Wird als Fallback für Application verwendet, falls kein Dokumentstatus gefunden wurde.
+    EN: Retrieves the approval status (configured field vero_status / 515) directly from the Akte.
+        Used as fallback for Application if document-level status is unavailable.
     """
     if not location_url:
         return "UNBEKANNT"
 
     akte_id = location_url.split("/")[-1].split("?")[0]
+    target_status_id = str(D3_FIELD_VERO_STATUS).strip().lower()
 
-    # Шаг 1: Попытка через штатный модуль парсинга свойств объекта d.3
     try:
         details = get_details_from_d3_object(d3_client, akte_id)
         if details and isinstance(details, dict):
@@ -136,9 +146,11 @@ def get_akte_status_in_d3(d3_client: D3DMSClient, location_url: str) -> str:
             elif "pdf_zu_allris_hochgeladen" in raw_dump:
                 return "PDF_zu_ALLRIS_hochgeladen"
     except Exception as e:
-        logging.debug(f"get_details_from_d3_object для Акты {akte_id} вернул ошибку: {e}")
+        logging.debug(
+            f"DE: get_details_from_d3_object für Akte {akte_id} fehlgeschlagen: {e} | "
+            f"EN: get_details_from_d3_object for Akte {akte_id} failed: {e}"
+        )
 
-    # Шаг 2: Прямой HTTP-запрос с нормализацией URL (добавление схемы D3_URL)
     base = str(D3_URL).rstrip("/")
     loc_str = str(location_url).strip()
     full_url = loc_str if loc_str.startswith(("http://", "https://")) else f"{base}/{loc_str.lstrip('/')}"
@@ -176,7 +188,7 @@ def get_akte_status_in_d3(d3_client: D3DMSClient, location_url: str) -> str:
             properties = data.get("properties", []) or data.get("objectProperties", [])
             for p in properties:
                 k = str(p.get("key", "") or p.get("id", "")).strip().lower()
-                if k == "515" or k.endswith(".515") or "status" in k:
+                if k == target_status_id or k.endswith(f".{target_status_id}") or "status" in k:
                     vals = p.get("values", []) or [p.get("value")]
                     if vals and vals[0]:
                         val_str = str(vals[0]).strip()
@@ -192,15 +204,20 @@ def get_akte_status_in_d3(d3_client: D3DMSClient, location_url: str) -> str:
                 return "PDF_zu_ALLRIS_hochgeladen"
 
     except Exception as e:
-        logging.warning(f"⚠️ Ошибка при запросе статуса Акты ({full_url}): {e}")
+        logging.warning(
+            f"⚠️ DE: Fehler bei Abfrage des Aktenstatus ({full_url}): {e} | "
+            f"EN: Error querying Akte status ({full_url}): {e}"
+        )
 
     return "UNBEKANNT"
 
 
 def update_dspace_internal_ids(scanner: DSpacePoolScanner, item_uuid: str, id_values: list) -> bool:
     """
-    Записывает параллельные значения (Fonds и Finanzstelle) в повторяющееся поле
-    oairecerif.internalid через RFC 6902 JSON-Patch (remove + append /-).
+    DE: Schreibt parallele SAP-Kennungen (Fonds und Finanzstelle) in das wiederholbare Feld
+        DSPACE_INTERNALID_FIELD (oairecerif.internalid) per RFC 6902 JSON-Patch.
+    EN: Writes parallel SAP identifiers (Fonds and Finanzstelle) into the repeatable field
+        DSPACE_INTERNALID_FIELD (oairecerif.internalid) via RFC 6902 JSON-Patch.
     """
     if not id_values:
         return False
@@ -214,23 +231,21 @@ def update_dspace_internal_ids(scanner: DSpacePoolScanner, item_uuid: str, id_va
     if xsrf_token:
         headers["X-XSRF-TOKEN"] = xsrf_token
 
-    # 1. Очистка старых записей
     try:
         patch_remove = [
             {
                 "op": "remove",
-                "path": f"/metadata/{TARGET_DSPACE_INTERNALID_FIELD}"
+                "path": f"/metadata/{DSPACE_INTERNALID_FIELD}"
             }
         ]
         scanner.session.patch(url, json=patch_remove, headers=headers, timeout=10)
     except Exception:
         pass
 
-    # 2. Добавление каждого значения отдельной операцией через путь /- (append)
     patch_add_ops = [
         {
             "op": "add",
-            "path": f"/metadata/{TARGET_DSPACE_INTERNALID_FIELD}/-",
+            "path": f"/metadata/{DSPACE_INTERNALID_FIELD}/-",
             "value": {
                 "value": str(val).strip(),
                 "language": None,
@@ -245,24 +260,40 @@ def update_dspace_internal_ids(scanner: DSpacePoolScanner, item_uuid: str, id_va
     try:
         resp = scanner.session.patch(url, json=patch_add_ops, headers=headers, timeout=10)
         if resp.status_code in [200, 204]:
-            logging.info(f"✅ Успешно записаны значения {id_values} в {TARGET_DSPACE_INTERNALID_FIELD} (UUID: {item_uuid})")
+            logging.info(
+                f"✅ DE: Werte {id_values} erfolgreich in {DSPACE_INTERNALID_FIELD} gespeichert | "
+                f"EN: Values {id_values} saved to {DSPACE_INTERNALID_FIELD} (UUID: {item_uuid})"
+            )
             return True
         else:
-            logging.error(f"[-] Ошибка PATCH add DSpace ({resp.status_code}): {resp.text}")
+            logging.error(
+                f"[-] DE: DSpace PATCH-add-Fehler ({resp.status_code}): {resp.text} | "
+                f"EN: DSpace PATCH-add error ({resp.status_code}): {resp.text}"
+            )
     except Exception as e:
-        logging.error(f"[-] Исключение при обновлении internalid: {e}")
+        logging.error(
+            f"[-] DE: Ausnahme beim Aktualisieren von {DSPACE_INTERNALID_FIELD}: {e} | "
+            f"EN: Exception updating {DSPACE_INTERNALID_FIELD}: {e}"
+        )
 
     return False
 
 
 def get_linked_application_uuid(wf_details: dict) -> str:
-    """Извлекает UUID родительской заявки (Application)."""
+    """
+    DE: Extrahiert die UUID der übergeordneten Application aus den konfigurierten Verknüpfungsfeldern.
+    EN: Extracts the parent Application UUID from configured relation fields.
+    """
     extracted = DSpaceToD3Mapper.extract_parent_application_uuid(wf_details)
     if extracted and len(extracted) >= 36:
         return extracted
 
     metadata_raw = wf_details.get("metadata_raw", {})
-    fields_to_check = ["veroFU.application", "dc.relation.project", "oairecerif.fundingParent"]
+    fields_to_check = DSPACE_PARENT_APP_FIELDS or [
+        "veroFU.application",
+        "dc.relation.project",
+        "oairecerif.fundingParent",
+    ]
 
     for field in fields_to_check:
         entries = metadata_raw.get(field, [])
@@ -277,29 +308,28 @@ def get_linked_application_uuid(wf_details: dict) -> str:
                     return str(val)
 
     metadata = wf_details.get("metadata", {})
-    app_uuid_list = (
-        metadata.get("veroFU.application")
-        or metadata.get("dc.relation.project")
-        or metadata.get("oairecerif.fundingParent")
-        or []
-    )
-    if app_uuid_list:
-        val = app_uuid_list[0]
-        if isinstance(val, dict):
-            if val.get("authority") and len(str(val.get("authority"))) >= 36:
-                return str(val.get("authority")).strip()
-            if val.get("value") and len(str(val.get("value"))) >= 36:
-                return str(val.get("value")).strip()
-        elif val and len(str(val)) >= 36 and "-" in str(val):
-            return str(val)
+    for field in fields_to_check:
+        app_uuid_list = metadata.get(field) or []
+        if app_uuid_list:
+            val = app_uuid_list[0]
+            if isinstance(val, dict):
+                if val.get("authority") and len(str(val.get("authority"))) >= 36:
+                    return str(val.get("authority")).strip()
+                if val.get("value") and len(str(val.get("value"))) >= 36:
+                    return str(val.get("value")).strip()
+            elif val and len(str(val)) >= 36 and "-" in str(val):
+                return str(val)
 
     return ""
 
 
 def is_rejection_status(status_string: str) -> bool:
-    """Проверяет, содержит ли статус маркеры отклонения (включая VPPF_abgelehnt)."""
+    """
+    DE: Prüft anhand der Liste rejection_statuses in config.cfg, ob eine Ablehnung vorliegt.
+    EN: Checks against rejection_statuses in config.cfg whether the status indicates rejection.
+    """
     s = str(status_string).strip().lower()
-    rejection_keywords = [
+    rejection_keywords = D3_REJECTION_STATUSES or [
         "vppf_abgelehnt",
         "praesidium_nein",
         "abgelehnt",
@@ -307,27 +337,40 @@ def is_rejection_status(status_string: str) -> bool:
         "abbruch",
         "kostenstelle_abgelehnt",
         "nein",
-        "rejected"
+        "rejected",
     ]
     return any(k in s for k in rejection_keywords)
 
 
 def is_approval_status(status_string: str) -> bool:
-    """Проверяет, содержит ли статус маркеры положительного решения."""
+    """
+    DE: Prüft anhand der Liste approval_statuses in config.cfg, ob eine Genehmigung vorliegt.
+    EN: Checks against approval_statuses in config.cfg whether the status indicates approval.
+    """
     s = str(status_string).strip().lower()
     if is_rejection_status(s):
         return False
-    return "praesidium_ja" in s or "kostenstelle_vergeben" in s
+    approval_keywords = D3_APPROVAL_STATUSES or ["praesidium_ja", "kostenstelle_vergeben"]
+    return any(k in s for k in approval_keywords)
 
 
 def _extract_doc_number(doc: dict) -> int:
-    """Извлекает числовую часть ID документа d.3 для сортировки по хронологии."""
+    """
+    DE: Extrahiert den numerischen Teil der d.3-Dokument-ID für chronologische Sortierung.
+    EN: Extracts the numeric portion of a d.3 document ID for chronological sorting.
+    """
     doc_id = str(doc.get("doc_id", ""))
     digits = re.sub(r"\D", "", doc_id)
     return int(digits) if digits else 0
 
 
 def find_specific_task_document(docs: list, target_folder_code: str, item_uuid: str, task_title: str = "") -> dict:
+    """
+    DE: Identifiziert das zur Aufgabe gehörende Dokument im Zielordner (/009 oder /002)
+        über UUID, Titel oder chronologische Reihenfolge.
+    EN: Identifies the task-specific document inside the target folder (/009 or /002)
+        by matching UUID, title, or chronological order.
+    """
     if not docs:
         return {}
 
@@ -338,7 +381,10 @@ def find_specific_task_document(docs: list, target_folder_code: str, item_uuid: 
     uuid_clean = item_uuid.strip().lower() if item_uuid else ""
     title_clean = task_title.strip().lower() if task_title else ""
 
-    logging.info(f"🔍 Сканирование папки {target_folder_code} (Найдено документов: {len(folder_docs)}) для UUID=[{item_uuid}]:")
+    logging.info(
+        f"🔍 DE: Scanne Ordner {target_folder_code} (Gefunden: {len(folder_docs)}) / "
+        f"EN: Scanning folder {target_folder_code} (Found: {len(folder_docs)}) for UUID=[{item_uuid}]:"
+    )
 
     for doc in folder_docs:
         doc_id = doc.get("doc_id", "")
@@ -358,7 +404,10 @@ def find_specific_task_document(docs: list, target_folder_code: str, item_uuid: 
             uuid_clean in doc_title.lower() or
             uuid_clean in raw_dump
         ):
-            logging.info(f"🎯 [MATCH BY UUID] Документ ID={doc_id} однозначно идентифицирован по UUID {item_uuid}")
+            logging.info(
+                f"🎯 [MATCH BY UUID] DE: Dokument ID={doc_id} per UUID identifiziert | "
+                f"EN: Document ID={doc_id} matched by UUID {item_uuid}"
+            )
             return doc
 
     if title_clean:
@@ -366,12 +415,18 @@ def find_specific_task_document(docs: list, target_folder_code: str, item_uuid: 
             doc_id = doc.get("doc_id", "")
             doc_title = str(doc.get("title", "")).strip().lower()
             if title_clean in doc_title or doc_title in title_clean:
-                logging.info(f"🎯 [MATCH BY TITLE] Документ ID={doc_id} сопоставлен по названию '{task_title}'")
+                logging.info(
+                    f"🎯 [MATCH BY TITLE] DE: Dokument ID={doc_id} über Titel zugeordnet | "
+                    f"EN: Document ID={doc_id} matched by title '{task_title}'"
+                )
                 return doc
 
     if len(folder_docs) == 1:
         single_doc = folder_docs[0]
-        logging.info(f"🎯 [SINGLE DOC] В папке {target_folder_code} найден единственный документ ID={single_doc.get('doc_id')}")
+        logging.info(
+            f"🎯 [SINGLE DOC] DE: Einziges Dokument im Ordner {target_folder_code}: ID={single_doc.get('doc_id')} | "
+            f"EN: Single document in folder {target_folder_code}: ID={single_doc.get('doc_id')}"
+        )
         return single_doc
 
     folder_docs_sorted = sorted(folder_docs, key=_extract_doc_number, reverse=True)
@@ -380,7 +435,8 @@ def find_specific_task_document(docs: list, target_folder_code: str, item_uuid: 
     newest_status = newest_doc.get("vero_status_515", "")
     if newest_status and newest_status != "UNBEKANNT":
         logging.info(
-            f"🎯 [MATCH BY LATEST] В папке {target_folder_code} выбран новейший документ ID={newest_doc.get('doc_id')} (Status={newest_status})"
+            f"🎯 [MATCH BY LATEST] DE: Neuestes Dokument gewählt ID={newest_doc.get('doc_id')} (Status={newest_status}) | "
+            f"EN: Selected latest document ID={newest_doc.get('doc_id')} (Status={newest_status})"
         )
         return newest_doc
 
@@ -388,7 +444,8 @@ def find_specific_task_document(docs: list, target_folder_code: str, item_uuid: 
         st = doc.get("vero_status_515", "")
         if is_approval_status(st):
             logging.info(
-                f"🎯 [MATCH BY APPROVAL] В папке {target_folder_code} найден одобренный документ ID={doc.get('doc_id')} (Status={st})"
+                f"🎯 [MATCH BY APPROVAL] DE: Genehmigtes Dokument gewählt ID={doc.get('doc_id')} (Status={st}) | "
+                f"EN: Selected approved document ID={doc.get('doc_id')} (Status={st})"
             )
             return doc
 
@@ -396,22 +453,28 @@ def find_specific_task_document(docs: list, target_folder_code: str, item_uuid: 
         st = doc.get("vero_status_515", "")
         if st and st != "UNBEKANNT":
             logging.info(
-                f"🎯 [MATCH BY KNOWN STATUS] В папке {target_folder_code} выбран документ ID={doc.get('doc_id')} со статусом '{st}'"
+                f"🎯 [MATCH BY KNOWN STATUS] DE: Dokument mit Status '{st}' gewählt: ID={doc.get('doc_id')} | "
+                f"EN: Selected document with status '{st}': ID={doc.get('doc_id')}"
             )
             return doc
 
     logging.info(
-        f"🎯 [MATCH BY FALLBACK] В папке {target_folder_code} выбран новейший документ ID={newest_doc.get('doc_id')}"
+        f"🎯 [MATCH BY FALLBACK] DE: Fallback auf neuestes Dokument ID={newest_doc.get('doc_id')} | "
+        f"EN: Fallback to latest document ID={newest_doc.get('doc_id')}"
     )
     return newest_doc
 
 
 def process_live_workflow():
+    """
+    DE: Führt einen vollständigen Synchronisationszyklus aus (Phase 1: pooltasks -> d.3, Phase 2: claimedtasks -> DSpace).
+    EN: Executes a complete synchronization cycle (Phase 1: pooltasks -> d.3, Phase 2: claimedtasks -> DSpace).
+    """
     if not os.path.exists(T_DRIVE_DIR):
         os.makedirs(T_DRIVE_DIR)
 
     scanner = DSpacePoolScanner(DSPACE_BASE_URL)
-    if not scanner.login(BOT_EMAIL, BOT_PASSWORD):
+    if not scanner.login(BOT_EMAIL, BOT_PASSWORD, BOT_TOKEN):
         logging.error(t("AUTH_DSPACE_ERROR"))
         return
 
@@ -419,7 +482,8 @@ def process_live_workflow():
     d3_authenticated = d3_client.login()
 
     # =========================================================================
-    # ФАЗА 1: ОБРАБОТКА НОВЫХ ЗАДАЧ ИЗ ПУЛА (POOLTASKS) -> В d.3 -> CLAIM
+    # DE: PHASE 1: VERARBEITUNG NEUER POOL-AUFGABEN (POOLTASKS) -> d.3 -> CLAIM
+    # EN: PHASE 1: PROCESSING NEW POOL TASKS (POOLTASKS) -> d.3 -> CLAIM
     # =========================================================================
     logging.info("\n==============================================================")
     logging.info(t("PHASE_1_TITLE"))
@@ -443,11 +507,13 @@ def process_live_workflow():
             title_list = metadata.get("dc.title", ["Unbenannter_Eintrag"])
             project_title = title_list[0] if title_list else "Unbenannter_Eintrag"
 
-            is_funding = "veroFU.application" in metadata or "oairecerif.funding.identifier" in metadata
+            app_type = DSpaceToD3Mapper.detect_application_type(wf_details)
+            has_funding_marker = any(field in metadata for field in DSPACE_FUNDING_DETECTION_FIELDS)
+            is_funding = (app_type == "FUNDING") or has_funding_marker
 
             entity_type = "Funding" if is_funding else "Application"
             folder_code = D3_FOLDER_FUNDING if is_funding else D3_FOLDER_APPLICATION
-            folder_name = "Bewilligung, Änderung, Bescheid" if is_funding else "Antragsunterlagen / Meldebogen"
+            folder_name = D3_FOLDER_FUNDING_NAME if is_funding else D3_FOLDER_APPLICATION_NAME
 
             logging.info(
                 "\n" + t("POOL_TASK_INFO", idx=idx, total=len(pool_tasks), task_id=pooltask_id, entity_type=entity_type,
@@ -473,7 +539,6 @@ def process_live_workflow():
                 app_aktenzeichen = d3_client.get_aktenzeichen(location_url)
                 app_status_in_d3 = "UNBEKANNT"
 
-                # Шаг 1: Проверяем документ заявки в папке /009 с поиском по UUID
                 if app_aktenzeichen != "UNBEKANNT":
                     app_files = search_antrag_files_in_d3(
                         d3_client,
@@ -489,7 +554,6 @@ def process_live_workflow():
                     if parent_app_doc:
                         app_status_in_d3 = parent_app_doc.get("vero_status_515", "UNBEKANNT")
 
-                # Шаг 2: Фоллбэк на статус родительской Акты, если в документе UNBEKANNT
                 if app_status_in_d3 == "UNBEKANNT":
                     app_status_in_d3 = get_akte_status_in_d3(d3_client, location_url)
 
@@ -542,12 +606,15 @@ def process_live_workflow():
                 scanner.claim_pool_task(pooltask_id)
             else:
                 logging.warning(
-                    f"⚠️ Ошибка при обработке {entity_type} (Vero_ID={vero_id}). Загрузка не удалась, задача оставлена в пуле.")
+                    f"⚠️ DE: Fehler bei Verarbeitung von {entity_type} (Vero_ID={vero_id}), Aufgabe bleibt im Pool | "
+                    f"EN: Error processing {entity_type} (Vero_ID={vero_id}), task remains in pool."
+                )
     else:
         logging.info(t("NO_POOL_TASKS"))
 
     # =========================================================================
-    # ФАЗА 2: МОНИТОРИНГ ПРИНЯТЫХ БОТОМ ЗАДАЧ (CLAIMEDTASKS) И СТАТУСА В d.3
+    # DE: PHASE 2: ÜBERWACHUNG ÜBERNOMMENER AUFGABEN (CLAIMEDTASKS) & d.3-STATUS
+    # EN: PHASE 2: MONITORING CLAIMED TASKS (CLAIMEDTASKS) & d.3 STATUS
     # =========================================================================
     logging.info("\n==============================================================")
     logging.info(t("PHASE_2_TITLE"))
@@ -568,7 +635,9 @@ def process_live_workflow():
 
             metadata = wf_details.get("metadata", {})
             project_title = metadata.get("dc.title", ["Unbenannter_Eintrag"])[0]
-            is_funding = "veroFU.application" in metadata or "oairecerif.funding.identifier" in metadata
+            app_type = DSpaceToD3Mapper.detect_application_type(wf_details)
+            has_funding_marker = any(field in metadata for field in DSPACE_FUNDING_DETECTION_FIELDS)
+            is_funding = (app_type == "FUNDING") or has_funding_marker
             entity_type = "Funding" if is_funding else "Application"
 
             logging.info("\n" + t("CLAIMED_TASK_INFO", idx=idx, total=len(claimed_tasks), task_id=claimedtask_id,
@@ -590,12 +659,7 @@ def process_live_workflow():
                 akte_id = location_url.split("/")[-1].split("?")[0]
                 aktenzeichen = d3_client.get_aktenzeichen(location_url)
 
-                # ==============================================================
-                # РАЗДЕЛЕНИЕ ЛОГИКИ: APPLICATION VS FUNDING
-                # ==============================================================
                 if not is_funding:
-                    # ДЛЯ APPLICATION:
-                    # Шаг 1: Ищем конкретный документ Meldebogen в папке /009 по UUID
                     if aktenzeichen != "UNBEKANNT":
                         files = search_antrag_files_in_d3(
                             d3_client,
@@ -612,17 +676,17 @@ def process_live_workflow():
                         if target_doc:
                             doc_status_in_d3 = target_doc.get("vero_status_515", "UNBEKANNT")
                             logging.info(
-                                f"📄 Zugeordnetes d.3-Dokument: ID={target_doc.get('doc_id')} (Titel: '{target_doc.get('title')}', "
-                                f"Status={doc_status_in_d3})"
+                                f"📄 DE: Zugeordnetes d.3-Dokument / EN: Matched d.3 document: "
+                                f"ID={target_doc.get('doc_id')} (Titel='{target_doc.get('title')}', Status={doc_status_in_d3})"
                             )
 
-                    # Шаг 2: Фоллбэк на уровень Акты, если в документе статус UNBEKANNT
                     if doc_status_in_d3 == "UNBEKANNT":
                         doc_status_in_d3 = get_akte_status_in_d3(d3_client, location_url)
-                        logging.info(f"📊 Aktueller Aktenstatus [Application] in d.3 (Akte-Ebene, Feld 515): >>> {doc_status_in_d3} <<<")
-
+                        logging.info(
+                            f"📊 DE: Aktenstatus [Application] in d.3 (Akte-Ebene) / "
+                            f"EN: Dossier status [Application] in d.3 (Akte level): >>> {doc_status_in_d3} <<<"
+                        )
                 else:
-                    # ДЛЯ FUNDING: Статус и реквизиты живут на уровне документа в /002!
                     if aktenzeichen != "UNBEKANNT":
                         files = search_antrag_files_in_d3(
                             d3_client,
@@ -642,29 +706,30 @@ def process_live_workflow():
                             fonds_val = target_doc.get("fonds", "") or target_doc.get("kostenstelle", "")
                             finanzstelle_val = target_doc.get("finanzstelle", "")
                             logging.info(
-                                f"📄 Zugeordnetes d.3-Dokument: ID={target_doc.get('doc_id')} (Titel: '{target_doc.get('title')}', "
+                                f"📄 DE: Zugeordnetes d.3-Dokument / EN: Matched d.3 document: "
+                                f"ID={target_doc.get('doc_id')} (Titel='{target_doc.get('title')}', "
                                 f"Fonds='{fonds_val}', Finanzstelle='{finanzstelle_val}')"
                             )
                         else:
-                            logging.warning(f"⚠️ d.3-Dokument für Funding (Vero_ID={vero_id}) im Ordner {D3_FOLDER_FUNDING} noch nicht gefunden.")
+                            logging.warning(
+                                f"⚠️ DE: d.3-Dokument für Funding (Vero_ID={vero_id}) im Ordner {D3_FOLDER_FUNDING} noch nicht gefunden | "
+                                f"EN: d.3 document for Funding (Vero_ID={vero_id}) not yet found in folder {D3_FOLDER_FUNDING}."
+                            )
 
             logging.info(t("DOC_STATUS_IN_D3", entity_type=entity_type,
                            folder_code=(D3_FOLDER_FUNDING if is_funding else D3_FOLDER_APPLICATION),
                            status=doc_status_in_d3))
 
-            # ------------------------------------------------------------------
-            # 1. ОБРАБОТКА ЯВНОГО СТАТУСНОГО ОТКЛОНЕНИЯ В d.3 (ВКЛЮЧАЯ VPPF_abgelehnt)
-            # ------------------------------------------------------------------
             if is_rejection_status(doc_status_in_d3):
-                logging.info(f"🚫 [ABGELEHNT] {entity_type} in d.3 DMS abgelehnt (Status: {doc_status_in_d3}).")
+                logging.info(
+                    f"🚫 [ABGELEHNT / REJECTED] DE: {entity_type} in d.3 DMS abgelehnt | "
+                    f"EN: {entity_type} rejected in d.3 DMS (Status: {doc_status_in_d3})."
+                )
                 scanner.reject_claimed_task(
                     claimedtask_id,
-                    reason=f"In d.3 DMS abgelehnt (Status: {doc_status_in_d3})."
+                    reason=f"In d.3 DMS abgelehnt / Rejected in d.3 DMS (Status: {doc_status_in_d3})."
                 )
 
-            # ------------------------------------------------------------------
-            # 2. ОБРАБОТКА ЗАВЕРШЕНИЯ / ОДОБРЕНИЯ
-            # ------------------------------------------------------------------
             elif is_approval_status(doc_status_in_d3):
                 if is_funding:
                     valid_fonds = is_valid_kostenstelle(fonds_val)
@@ -677,7 +742,10 @@ def process_live_workflow():
                         if valid_finanzstelle and finanzstelle_val not in sap_identifiers:
                             sap_identifiers.append(finanzstelle_val)
 
-                        logging.info(f"🎉 [GENEHMIGT] Funding genehmigt mit SAP-Kennungen (Fonds/Finanzstelle): {sap_identifiers}")
+                        logging.info(
+                            f"🎉 [GENEHMIGT / APPROVED] DE: Funding genehmigt mit SAP-Kennungen | "
+                            f"EN: Funding approved with SAP identifiers (Fonds/Finanzstelle): {sap_identifiers}"
+                        )
                         item_target_uuid = item_info.get("uuid") or vero_id
 
                         update_ok = update_dspace_internal_ids(
@@ -689,31 +757,34 @@ def process_live_workflow():
                         if update_ok:
                             scanner.approve_claimed_task(claimedtask_id)
                         else:
-                            logging.error(f"❌ Не удалось записать SAP-идентификаторы в DSpace. Задача {claimedtask_id} не утверждена.")
+                            logging.error(
+                                f"❌ DE: SAP-Kennungen konnten nicht in DSpace gespeichert werden (Task {claimedtask_id} bleibt offen) | "
+                                f"EN: Failed to save SAP identifiers in DSpace (Task {claimedtask_id} not approved)."
+                            )
 
                     elif is_explicit_rejection_value(fonds_val) or is_explicit_rejection_value(finanzstelle_val):
                         logging.warning(
-                            f"🚫 [ABGELEHNT] Finanzdaten wurden in d.3 abgelehnt (Fonds: '{fonds_val}', Finanzstelle: '{finanzstelle_val}'). "
-                            f"Aufgabe wird in DSpace abgelehnt."
+                            f"🚫 [ABGELEHNT / REJECTED] DE: Finanzdaten in d.3 abgelehnt | "
+                            f"EN: Financial data rejected in d.3 (Fonds: '{fonds_val}', Finanzstelle: '{finanzstelle_val}')."
                         )
                         scanner.reject_claimed_task(
                             claimedtask_id,
-                            reason=f"Abgelehnt: Finanzdaten in d.3 abgelehnt (Fonds: '{fonds_val}', Finanzstelle: '{finanzstelle_val}')."
+                            reason=f"Abgelehnt / Rejected: Finanzdaten in d.3 abgelehnt (Fonds: '{fonds_val}', Finanzstelle: '{finanzstelle_val}')."
                         )
 
                     else:
                         logging.info(
-                            f"⏳ [WARTEN / IN BEARBEITUNG] Funding-Status in d.3 ist bereits '{doc_status_in_d3}', "
-                            f"jedoch sind Fonds ('{fonds_val}') und Finanzstelle ('{finanzstelle_val}') noch leer. "
-                            f"Warte auf Formularabschluss im d.3 DMS..."
+                            f"⏳ [WARTEN / WAITING] DE: Funding-Status ist '{doc_status_in_d3}', aber Fonds ('{fonds_val}') "
+                            f"und Finanzstelle ('{finanzstelle_val}') sind noch leer | "
+                            f"EN: Funding status is '{doc_status_in_d3}', but Fonds and Finanzstelle are still empty."
                         )
                 else:
-                    logging.info(f"🎉 [GENEHMIGT] Application erfolgreich vom Präsidium genehmigt!")
+                    logging.info(
+                        "🎉 [GENEHMIGT / APPROVED] DE: Application vom Präsidium genehmigt | "
+                        "EN: Application approved by Presidential Board!"
+                    )
                     scanner.approve_claimed_task(claimedtask_id)
 
-            # ------------------------------------------------------------------
-            # 3. В ПРОЦЕССЕ СОГЛАСОВАНИЯ
-            # ------------------------------------------------------------------
             else:
                 logging.info(t("IN_PROGRESS", entity_type=entity_type, status=doc_status_in_d3))
     else:
@@ -725,6 +796,10 @@ def process_live_workflow():
 
 
 def main():
+    """
+    DE: Einstiegspunkt des kontinuierlichen Polling-Daemons.
+    EN: Main entrypoint for the continuous polling daemon.
+    """
     setup_logging()
     logging.info("==============================================================")
     logging.info(t("START_SERVICE", seconds=POLL_INTERVAL_SECONDS))
@@ -741,12 +816,13 @@ def main():
                 err_str = str(err).lower()
                 if "nameresolutionerror" in err_str or "getaddrinfo failed" in err_str:
                     logging.error(
-                        f"❌ Netzwerkfehler im Zyklus #{cycle_count}: Keine Internetverbindung "
-                        f"oder DNS-Auflösung fehlgeschlagen (Host nicht erreichbar)."
+                        f"❌ DE: Netzwerkfehler in Zyklus #{cycle_count}: DNS-Auflösung fehlgeschlagen | "
+                        f"EN: Network error in cycle #{cycle_count}: Host unreachable or DNS lookup failed."
                     )
                 else:
                     logging.error(
-                        f"❌ Verbindungsfehler im Zyklus #{cycle_count}: Serververbindung getrennt ({err})."
+                        f"❌ DE: Verbindungsfehler in Zyklus #{cycle_count}: {err} | "
+                        f"EN: Connection error in cycle #{cycle_count}: Server connection lost ({err})."
                     )
             except Exception as e:
                 logging.error(t("CYCLE_EXCEPTION", count=cycle_count, e=e), exc_info=True)

@@ -1,16 +1,17 @@
 # ==============================================================================
-# Script Name: dspace_to_d3_mapper.py
-# Version:     3.5.0
-# Date:        2026-09-24
+# File Name:   dspace_to_d3_mapper.py
+# Version:     3.6.0
+# Date:        2026-11-18
 # Author:      Oleh Riabtsev / AI Assistant
-# Description: Full field transformation module mapping DSpace-CRIS (VeRO)
-#              metadata to d.3 DMS properties payload and PDF generation schema.
-#              UPDATED: Added clean_d3_amount for d.3 money/numeric properties
-#              (field 154) and replaced Cyrillic words in PDF labels with German
-#              'oder' to eliminate black glyph rectangles.
+# Description: DE: Vollständiges Feld-Mapping-Modul von DSpace-CRIS (VeRO) nach
+#                  d.3 DMS und für die PDF-Meldebogen-Generierung. Alle Handles,
+#                  Kategorien, Feld-IDs und OE-Zuordnungen kommen aus config.cfg.
+#              EN: Full field transformation module mapping DSpace-CRIS (VeRO)
+#                  metadata to d.3 DMS properties payload and PDF report schema.
+#                  All handles, categories, field IDs, and OU mappings are
+#                  loaded from config.cfg.
 # ==============================================================================
 
-import json
 import logging
 import re
 
@@ -19,6 +20,43 @@ from config_loader import (
     DEFAULT_AUSSONDERUNG,
     DEFAULT_AUFBEWAHRUNGSFRIST,
     DEFAULT_VERO_STATUS,
+    DEFAULT_AKTENPLAN_PREFIX,
+    DSPACE_HANDLES_FACULTY_1,
+    DSPACE_HANDLES_FACULTY_2,
+    DSPACE_HANDLES_FUNDING,
+    DSPACE_HANDLES_OTHER,
+    DSPACE_PARENT_APP_FIELDS,
+    DSPACE_FUNDING_DETECTION_FIELDS,
+    D3_CATEGORY_AKTE,
+    D3_FIELD_FEDERFUEHRENDE_OE,
+    D3_FIELD_AKTENPLANZEICHEN,
+    D3_FIELD_ZDA,
+    D3_FIELD_AKTENTITEL,
+    D3_FIELD_AUSSONDERUNG,
+    D3_FIELD_AUFBEWAHRUNGSFRIST,
+    D3_FIELD_PROJEKT_TITEL,
+    D3_FIELD_PROJEKTLEITUNG,
+    D3_FIELD_FOERDERMITTELGEBER,
+    D3_FIELD_FOERDERSUMME,
+    D3_FIELD_FRIST_ODER_KENNZEICHEN,
+    D3_FIELD_ANSPRECHPERSON_ODER_OE,
+    D3_FIELD_PROJEKTSTART,
+    D3_FIELD_PROJEKTENDE,
+    D3_FIELD_FAKULTAET_EINRICHTUNG,
+    D3_FIELD_VERO_ID,
+    D3_FIELD_VERO_STATUS,
+    MAP_FACULTY_1_DISPLAY,
+    MAP_FACULTY_1_OE,
+    MAP_FACULTY_1_UNIT,
+    MAP_FACULTY_2_DISPLAY,
+    MAP_FACULTY_2_OE,
+    MAP_FACULTY_2_UNIT,
+    MAP_FUNDING_DISPLAY,
+    MAP_FUNDING_OE,
+    MAP_FUNDING_UNIT,
+    MAP_OTHER_DISPLAY,
+    MAP_OTHER_OE,
+    MAP_OTHER_UNIT,
 )
 
 logging.basicConfig(
@@ -35,33 +73,36 @@ class DSpaceToD3Mapper:
 
     TYPE_CONFIG_MATRIX = {
         "FACULTY_1": {
-            "display_name": "Application Faculty 1",
-            "federfuehrende_oe": "Fakultät I",
-            "fakultaet_einrichtung": "Fakultät I",
+            "display_name": MAP_FACULTY_1_DISPLAY,
+            "federfuehrende_oe": MAP_FACULTY_1_OE,
+            "fakultaet_einrichtung": MAP_FACULTY_1_UNIT,
         },
         "FACULTY_2": {
-            "display_name": "Application Faculty 2",
-            "federfuehrende_oe": "Fakultät II",
-            "fakultaet_einrichtung": "Fakultät II",
+            "display_name": MAP_FACULTY_2_DISPLAY,
+            "federfuehrende_oe": MAP_FACULTY_2_OE,
+            "fakultaet_einrichtung": MAP_FACULTY_2_UNIT,
         },
         "FUNDING": {
-            "display_name": "Funding / Drittmittel",
-            "federfuehrende_oe": "Drittmittelverwaltung",
-            "fakultaet_einrichtung": "Referat für Forschung und Nachwuchsförderung",
+            "display_name": MAP_FUNDING_DISPLAY,
+            "federfuehrende_oe": MAP_FUNDING_OE,
+            "fakultaet_einrichtung": MAP_FUNDING_UNIT,
         },
         "OTHER": {
-            "display_name": "Application Other",
-            "federfuehrende_oe": "Drittmittelverwaltung",
-            "fakultaet_einrichtung": "Zentrale Einrichtung / Sonstige",
+            "display_name": MAP_OTHER_DISPLAY,
+            "federfuehrende_oe": MAP_OTHER_OE,
+            "fakultaet_einrichtung": MAP_OTHER_UNIT,
         }
     }
 
     @classmethod
     def clean_faculty_name(cls, raw_faculty: str) -> str:
         """
-        Нормализует название факультета, отсекая расширенные суффиксы
-        (например, 'Fakultät I - Bildungs- und Kulturwissenschaften' -> 'Fakultät I'),
-        чтобы соответствовать строгому условию проверки в воркфлоу d.3 DMS.
+        DE: Normalisiert den Fakultätsnamen und entfernt erweiterte Zusätze
+            (z. B. 'Fakultät I - Bildungs- und Kulturwissenschaften' -> 'Fakultät I'),
+            um die d.3-Workflow-Bedingungen exakt zu erfüllen.
+        EN: Normalizes the faculty name by stripping extended suffixes
+            (e.g., 'Fakultät I - Bildungs- und Kulturwissenschaften' -> 'Fakultät I')
+            to match strict d.3 DMS workflow routing rules.
         """
         if not raw_faculty:
             return ""
@@ -80,11 +121,10 @@ class DSpaceToD3Mapper:
     @classmethod
     def clean_d3_amount(cls, raw_amount: str) -> str:
         """
-        Нормализует денежные и числовые суммы для полей d.3 DMS типа Money / Numeric (поле 154):
-        - '4.500.000' -> '4500000'
-        - '400.000 €' -> '400000'
-        - '1.250.000,50 EUR' -> '1250000.50'
-        - 'keine' -> ''
+        DE: Bereinigt Währungs- und Zahlenwerte für numerische d.3-Felder (z. B. Feld 154):
+            '4.500.000' -> '4500000', '1.250.000,50 EUR' -> '1250000.50', 'keine' -> ''.
+        EN: Normalizes currency and numeric strings for d.3 Money/Numeric properties (e.g. field 154):
+            '4.500.000' -> '4500000', '1.250.000,50 EUR' -> '1250000.50', 'keine' -> ''.
         """
         if not raw_amount:
             return ""
@@ -93,19 +133,16 @@ class DSpaceToD3Mapper:
         if not val:
             return ""
 
-        # Удаляем все символы кроме цифр, точек и запятых
         val = re.sub(r"[^\d,\.]", "", val)
         if not val:
             return ""
 
-        # Если присутствуют и точки, и запятые (немецкий формат 1.250.000,50)
         if "." in val and "," in val:
             val = val.replace(".", "").replace(",", ".")
         elif "," in val:
             val = val.replace(",", ".")
         elif "." in val:
             parts = val.split(".")
-            # Если несколько точек (4.500.000) или одна точка с 3 знаками после (400.000)
             if len(parts) > 2:
                 val = "".join(parts)
             elif len(parts) == 2 and len(parts[1]) == 3:
@@ -120,7 +157,8 @@ class DSpaceToD3Mapper:
     @classmethod
     def normalize_d3_date(cls, raw_date: str, is_end_date: bool = False) -> str:
         """
-        Приводит дату к стандарту ISO (YYYY-MM-DD), требуемому d.3 DMS для полей типа 'Datum'.
+        DE: Konvertiert Datumsangaben in das ISO-Format (YYYY-MM-DD) für d.3-Datumsfelder.
+        EN: Converts date strings into ISO format (YYYY-MM-DD) required by d.3 Date fields.
         """
         if not raw_date:
             return ""
@@ -129,11 +167,9 @@ class DSpaceToD3Mapper:
         if not val:
             return ""
 
-        # 1. Год (YYYY), например '2026'
         if re.fullmatch(r"\d{4}", val):
             return f"{val}-12-31" if is_end_date else f"{val}-01-01"
 
-        # 2. Год и месяц (YYYY-MM), например '2026-09'
         if re.fullmatch(r"\d{4}-\d{2}", val):
             year, month = val.split("-")
             if is_end_date:
@@ -141,12 +177,10 @@ class DSpaceToD3Mapper:
                 return f"{year}-{month}-{last_day}"
             return f"{val}-01"
 
-        # 3. Полный формат ISO: YYYY-MM-DD
         iso_match = re.match(r"^(\d{4})-(\d{2})-(\d{2})", val)
         if iso_match:
             return f"{iso_match.group(1)}-{iso_match.group(2)}-{iso_match.group(3)}"
 
-        # 4. Немецкий формат: DD.MM.YYYY
         de_match = re.match(r"^(\d{1,2})\.(\d{1,2})\.(\d{4})", val)
         if de_match:
             day = int(de_match.group(1))
@@ -155,12 +189,14 @@ class DSpaceToD3Mapper:
             return f"{year}-{month:02d}-{day:02d}"
 
         logging.warning(
-            f"Не удалось преобразовать значение даты '{val}' для d.3 DMS. Поле даты будет пропущено."
+            f"DE: Datumswert '{val}' konnte für d.3 DMS nicht konvertiert werden (Feld wird übersprungen). | "
+            f"EN: Could not parse date value '{val}' for d.3 DMS (field will be skipped)."
         )
         return ""
 
     @staticmethod
     def _truncate_for_d3(val: str, max_len: int = 250) -> str:
+        """DE: Begrenzt Textlängen für d.3-Felder | EN: Truncates strings to d.3 field limits."""
         if not val:
             return ""
         s = str(val).strip()
@@ -168,6 +204,7 @@ class DSpaceToD3Mapper:
 
     @staticmethod
     def _extract_first(metadata_dict: dict, key: str, default: str = "") -> str:
+        """DE: Extrahiert den ersten Wert eines Metadatenfeldes | EN: Extracts the first metadata value."""
         if key in metadata_dict:
             values = metadata_dict[key]
             if isinstance(values, list) and len(values) > 0:
@@ -185,38 +222,36 @@ class DSpaceToD3Mapper:
         return default
 
     @classmethod
+    def _extract_first_any(cls, metadata_dict: dict, keys: list, default: str = "") -> str:
+        """
+        DE: Prüft mehrere alternative Feldnamen (inkl. Tippfehler-Varianten im Schema) der Reihe nach.
+        EN: Checks multiple candidate metadata keys (including schema typo variants) in order.
+        """
+        for key in keys:
+            val = cls._extract_first(metadata_dict, key, "")
+            if val:
+                return val
+        return default
+
+    @classmethod
     def extract_parent_application_uuid(cls, dspace_item_details: dict) -> str:
         """
-        Надежное извлечение UUID родительской Application из полей связи Funding в DSpace-CRIS.
-        Проверяет атрибуты 'authority' и 'value' для полей связи.
+        DE: Ermittelt die UUID der übergeordneten Application aus den konfigurierten Verknüpfungsfeldern.
+        EN: Extracts the parent Application UUID from configured relation fields in DSpace-CRIS.
         """
+        metadata_raw = dspace_item_details.get("metadata_raw", {})
         metadata = dspace_item_details.get("metadata", {})
-        candidate_keys = [
+        candidate_keys = DSPACE_PARENT_APP_FIELDS or [
             "veroFU.application",
             "dc.relation.project",
             "cris.relation.project",
-            "oairecerif.funding.application"
+            "oairecerif.fundingParent",
+            "oairecerif.funding.application",
         ]
 
-        for key in candidate_keys:
-            if key in metadata and metadata[key]:
-                values = metadata[key]
-                if isinstance(values, list) and len(values) > 0:
-                    entry = values[0]
-                    if isinstance(entry, dict):
-                        auth = str(entry.get("authority", "")).strip()
-                        if auth and len(auth) > 10:  # робустная проверка на UUID
-                            return auth
-                        val = str(entry.get("value", "")).strip()
-                        if val and len(val) > 10:
-                            return val
-                    elif isinstance(entry, str):
-                        s = entry.strip()
-                        if s:
-                            return s
-
-        for k, values in metadata.items():
-            if "application" in k.lower() or "relation" in k.lower():
+        for source in (metadata_raw, metadata):
+            for key in candidate_keys:
+                values = source.get(key) or []
                 if isinstance(values, list) and len(values) > 0:
                     entry = values[0]
                     if isinstance(entry, dict):
@@ -226,11 +261,31 @@ class DSpaceToD3Mapper:
                         val = str(entry.get("value", "")).strip()
                         if val and len(val) > 10:
                             return val
+                    elif isinstance(entry, str):
+                        s = entry.strip()
+                        if len(s) > 10:
+                            return s
+
+        for source in (metadata_raw, metadata):
+            for k, values in source.items():
+                if "application" in k.lower() or "relation" in k.lower():
+                    if isinstance(values, list) and len(values) > 0:
+                        entry = values[0]
+                        if isinstance(entry, dict):
+                            auth = str(entry.get("authority", "")).strip()
+                            if auth and len(auth) > 10:
+                                return auth
+                            val = str(entry.get("value", "")).strip()
+                            if val and len(val) > 10:
+                                return val
+                        elif isinstance(entry, str) and len(entry.strip()) > 10:
+                            return entry.strip()
 
         return ""
 
     @staticmethod
     def _extract_all(metadata_dict: dict, key: str) -> list:
+        """DE: Extrahiert alle Werte eines wiederholbaren Feldes | EN: Extracts all values of a repeatable field."""
         key_lower = key.lower()
         for k, values in metadata_dict.items():
             if k.lower() == key_lower and isinstance(values, list):
@@ -249,6 +304,12 @@ class DSpaceToD3Mapper:
 
     @classmethod
     def build_aktenplanzeichen(cls, dspace_item_details: dict) -> str:
+        """
+        DE: Erzeugt das dynamische Aktenplanzeichen (z. B. '11.01.0.2026') aus config.cfg-Präfix,
+            Förderart und Startjahr.
+        EN: Builds the dynamic file plan reference (e.g., '11.01.0.2026') from config.cfg prefix,
+            funding type, and start year.
+        """
         metadata = dspace_item_details.get("metadata", {})
 
         funding_type = (
@@ -282,25 +343,48 @@ class DSpaceToD3Mapper:
         else:
             year = "2026"
 
-        return f"11.01.{code}.{year}"
+        prefix = str(DEFAULT_AKTENPLAN_PREFIX or "11.01").strip().rstrip(".")
+        return f"{prefix}.{code}.{year}"
 
     @classmethod
     def detect_application_type(cls, dspace_item_details: dict) -> str:
+        """
+        DE: Bestimmt die Kategorie (FACULTY_1, FACULTY_2, FUNDING, OTHER) zuerst über
+            die konfigurierten Sammlungs-Handles (config.cfg) und danach über Metadaten-Fallback.
+        EN: Determines routing category (FACULTY_1, FACULTY_2, FUNDING, OTHER) primarily via
+            configured collection handles (config.cfg) with metadata-based fallback.
+        """
         metadata = dspace_item_details.get("metadata", {})
-        collection_name = dspace_item_details.get("collection", {}).get("name", "").lower()
+        collection_info = dspace_item_details.get("collection", {})
+        collection_handle = str(collection_info.get("handle", "")).strip().lower()
+        collection_name = str(collection_info.get("name", "")).strip().lower()
         title = cls._extract_first(metadata, "dc.title", "").lower()
         entity_type = cls._extract_first(metadata, "dspace.entity.type", "").lower()
 
-        if entity_type == "funding" or "veroFU.application" in metadata or "oairecerif.funding.identifier" in metadata:
+        # 1. DE: Prüfung über konfigurierte Sammlungs-Handles | EN: Match configured collection handles
+        if collection_handle:
+            if collection_handle in DSPACE_HANDLES_FUNDING:
+                return "FUNDING"
+            if collection_handle in DSPACE_HANDLES_FACULTY_1:
+                return "FACULTY_1"
+            if collection_handle in DSPACE_HANDLES_FACULTY_2:
+                return "FACULTY_2"
+            if collection_handle in DSPACE_HANDLES_OTHER:
+                return "OTHER"
+
+        # 2. DE: Fallback über Entity-Typ und Metadatenfelder | EN: Fallback via entity type and metadata fields
+        has_funding_marker = any(field in metadata for field in DSPACE_FUNDING_DETECTION_FIELDS)
+        if entity_type == "funding" or has_funding_marker:
             return "FUNDING"
 
         fak_i = cls._extract_first(metadata, "veroAP.organizationUnit.FakI", "").lower()
+        fak_ii = cls._extract_first(metadata, "veroAP.organizationUnit.FakII", "").lower()
         org_unit = cls._extract_first(metadata, "vero.OrgUnit", "").lower()
         project_type = cls._extract_first(metadata, "veroAP.project.type", "").lower()
 
         if "faculty 1" in collection_name or "fakultät 1" in collection_name or "fakultät i" in org_unit or fak_i:
             return "FACULTY_1"
-        elif "faculty 2" in collection_name or "fakultät 2" in collection_name or "fakultät ii" in org_unit:
+        elif "faculty 2" in collection_name or "fakultät 2" in collection_name or "fakultät ii" in org_unit or fak_ii:
             return "FACULTY_2"
         elif "funding" in collection_name or "förderung" in collection_name or "funding" in project_type or "drittmittel" in title:
             return "FUNDING"
@@ -309,6 +393,10 @@ class DSpaceToD3Mapper:
 
     @classmethod
     def extract_ds_fields(cls, dspace_item_details: dict, custom_status: str = None) -> dict:
+        """
+        DE: Extrahiert und normalisiert alle relevanten Metadaten aus DSpace-CRIS.
+        EN: Extracts and normalizes all relevant metadata fields from DSpace-CRIS.
+        """
         metadata = dspace_item_details.get("metadata", {})
         item_info = dspace_item_details.get("item_info", {})
         collection_info = dspace_item_details.get("collection", {})
@@ -328,6 +416,7 @@ class DSpaceToD3Mapper:
             type_cfg["fakultaet_einrichtung"] or
             cls._extract_first(metadata, "cris.entity.faculty", "") or
             cls._extract_first(metadata, "veroAP.organizationUnit.FakI", "") or
+            cls._extract_first(metadata, "veroAP.organizationUnit.FakII", "") or
             cls._extract_first(metadata, "vero.OrgUnit", "")
         )
         cleaned_fakultaet = cls.clean_faculty_name(raw_fakultaet)
@@ -342,6 +431,7 @@ class DSpaceToD3Mapper:
             "vero_id": item_info.get("uuid") or str(wf_item_id),
             "workflow_item_id": str(wf_item_id),
             "collection_name": collection_info.get("name", ""),
+            "collection_handle": collection_info.get("handle", ""),
             "submitter_email": submitter_info.get("email", ""),
             "vero_status": custom_status or cls.DEFAULT_VERO_STATUS,
             "submitted_steps": submitted_steps_text,
@@ -376,7 +466,9 @@ class DSpaceToD3Mapper:
                 "amount_received": cls._extract_first(metadata, "veroFU.amount.received", ""),
                 "sap_internal_id": cls._extract_first(metadata, "oairecerif.internalid", ""),
 
-                "res_research_data": cls._extract_first(metadata, "veroFU.resources.researchData", ""),
+                "res_research_data": cls._extract_first_any(
+                    metadata, ["veroFU.resources.researchData", "veroFU.resources.reseachData"]
+                ),
                 "res_pub_costs": cls._extract_first(metadata, "veroFU.resources.publicationcosts", ""),
                 "res_openaccess": cls._extract_first(metadata, "veroFU.resources.openaccess", ""),
                 "res_overhead": cls._extract_first(metadata, "veroFU.resources.overhead", ""),
@@ -405,6 +497,8 @@ class DSpaceToD3Mapper:
                 "funding_end": cls.normalize_d3_date(raw_end, is_end_date=True),
 
                 "fak_i_unit": cls._extract_first(metadata, "veroAP.organizationUnit.FakI", ""),
+                "fak_ii_unit": cls._extract_first(metadata, "veroAP.organizationUnit.FakII", ""),
+                "ou_unit": cls._extract_first(metadata, "veroAP.organizationUnit.OU", ""),
                 "org_unit": cls._extract_first(metadata, "vero.OrgUnit", ""),
                 "institut": cls._extract_first(metadata, "vero.institut", ""),
                 "investigator": cls._extract_first(metadata, "crispj.investigator", ""),
@@ -412,7 +506,9 @@ class DSpaceToD3Mapper:
                 "contact_email": cls._extract_first(metadata, "veroAP.email.contact", ""),
                 "cooperation_org_unit": cls._extract_first(metadata, "veroAP.cooperation.organizationUnit", ""),
                 "institute_alt": cls._extract_first(metadata, "veroAP.institute", ""),
-                "cooperation_person": cls._extract_first(metadata, "veroAP.cooperation.person", ""),
+                "cooperation_person": cls._extract_first_any(
+                    metadata, ["veroAP.cooperation.person", "veroAP.cooperatiuon.person"]
+                ),
                 "cooperation_extern": cls._extract_first(metadata, "veroAP.cooperation.extern", ""),
                 "lead": cls._extract_first(metadata, "veroAP.lead", ""),
                 "inst_name_lead": cls._extract_first(metadata, "veroAP.instNameLead", ""),
@@ -422,7 +518,9 @@ class DSpaceToD3Mapper:
                 "crosssection_subject": cls._extract_first(metadata, "veroAP.crosssection.subject", "") or cls._extract_first(metadata, "veroAP.research.subject", ""),
                 "subject_other": cls._extract_first(metadata, "veroAP.subject.other", ""),
                 "abstract": cls._extract_first(metadata, "veroAP.abstract", ""),
-                "personell_health_data": cls._extract_first(metadata, "veroAP.personellhealthData", ""),
+                "personell_health_data": cls._extract_first_any(
+                    metadata, ["veroAP.personellhealthData", "veroAP.personellhelathData"]
+                ),
 
                 "funding_type": cls._extract_first(metadata, "veroAP.funding.type", ""),
                 "funding_funder": cls._extract_first(metadata, "veroAP.funding.funderlist", ""),
@@ -434,7 +532,9 @@ class DSpaceToD3Mapper:
                 "hr_explained": cls._extract_first(metadata, "veroAP.HRexplained", ""),
                 "resources_material": cls._extract_first(metadata, "veroAP.resources.material", ""),
                 "resources_subcontracting": cls._extract_first(metadata, "veroAP.resources.subcontracting", ""),
-                "resources_research_data": cls._extract_first(metadata, "veroAP.resources.researchData", ""),
+                "resources_research_data": cls._extract_first_any(
+                    metadata, ["veroAP.resources.researchData", "veroAP.resources.reseachData"]
+                ),
                 "resources_pub_costs": cls._extract_first(metadata, "veroAP.resources.publicationcosts", ""),
                 "resources_openaccess": cls._extract_first(metadata, "veroAP.resources.openaccess", ""),
                 "resources_overhead": cls._extract_first(metadata, "veroAP.resources.overhead", ""),
@@ -459,6 +559,12 @@ class DSpaceToD3Mapper:
     @classmethod
     def map_dspace_item_to_d3_akte_payload(cls, dspace_item_details: dict, repo_id: str,
                                            custom_status: str = None) -> dict:
+        """
+        DE: Erstellt die JSON-Payload zur Anlage einer Drittmittelakte (ADRIT) in d.3 DMS
+            unter Verwendung der konfigurierten Feld-IDs aus [D3_FIELDS].
+        EN: Builds the JSON payload for creating a third-party funding dossier (ADRIT) in d.3 DMS
+            using field IDs configured under [D3_FIELDS].
+        """
         if not dspace_item_details:
             return None
 
@@ -466,38 +572,38 @@ class DSpaceToD3Mapper:
         is_funding = (ds_fields["app_type"] == "FUNDING")
 
         properties = [
-            {"key": "9", "values": [cls._truncate_for_d3(ds_fields["vero_id"])]},
-            {"key": "4", "values": [ds_fields["aktenplanzeichen"]]},
-            {"key": "7", "values": [cls.DEFAULT_ZDA]},
-            {"key": "14", "values": [cls.DEFAULT_AUSSONDERUNG]},
-            {"key": "34", "values": [cls.DEFAULT_AUFBEWAHRUNGSFRIST]},
-            {"key": "2", "values": [ds_fields["federfuehrende_oe"]]},
-            {"key": "505", "values": [cls._truncate_for_d3(ds_fields["fakultaet_einrichtung"])]},
-            {"key": "514", "values": [cls._truncate_for_d3(ds_fields["vero_id"])]},
-            {"key": "515", "values": [cls._truncate_for_d3(ds_fields["vero_status"])]},
+            {"key": str(D3_FIELD_AKTENTITEL), "values": [cls._truncate_for_d3(ds_fields["vero_id"])]},
+            {"key": str(D3_FIELD_AKTENPLANZEICHEN), "values": [ds_fields["aktenplanzeichen"]]},
+            {"key": str(D3_FIELD_ZDA), "values": [cls.DEFAULT_ZDA]},
+            {"key": str(D3_FIELD_AUSSONDERUNG), "values": [cls.DEFAULT_AUSSONDERUNG]},
+            {"key": str(D3_FIELD_AUFBEWAHRUNGSFRIST), "values": [cls.DEFAULT_AUFBEWAHRUNGSFRIST]},
+            {"key": str(D3_FIELD_FEDERFUEHRENDE_OE), "values": [ds_fields["federfuehrende_oe"]]},
+            {"key": str(D3_FIELD_FAKULTAET_EINRICHTUNG), "values": [cls._truncate_for_d3(ds_fields["fakultaet_einrichtung"])]},
+            {"key": str(D3_FIELD_VERO_ID), "values": [cls._truncate_for_d3(ds_fields["vero_id"])]},
+            {"key": str(D3_FIELD_VERO_STATUS), "values": [cls._truncate_for_d3(ds_fields["vero_status"])]},
         ]
 
         if is_funding:
             optional_fields = [
-                ("109", ds_fields["title"]),
-                ("149", ds_fields["investigator"]),
-                ("154", cls.clean_d3_amount(ds_fields["amount_granted"])),
-                ("153", ds_fields["funding_funder"]),
-                ("284", ds_fields["funding_start"]),
-                ("285", ds_fields["funding_end"]),
-                ("156", ds_fields["org_unit"]),
-                ("155", ds_fields["funding_identifier"]),
+                (str(D3_FIELD_PROJEKT_TITEL), ds_fields["title"]),
+                (str(D3_FIELD_PROJEKTLEITUNG), ds_fields["investigator"]),
+                (str(D3_FIELD_FOERDERSUMME), cls.clean_d3_amount(ds_fields["amount_granted"])),
+                (str(D3_FIELD_FOERDERMITTELGEBER), ds_fields["funding_funder"]),
+                (str(D3_FIELD_PROJEKTSTART), ds_fields["funding_start"]),
+                (str(D3_FIELD_PROJEKTENDE), ds_fields["funding_end"]),
+                (str(D3_FIELD_ANSPRECHPERSON_ODER_OE), ds_fields["org_unit"]),
+                (str(D3_FIELD_FRIST_ODER_KENNZEICHEN), ds_fields["funding_identifier"]),
             ]
         else:
             optional_fields = [
-                ("109", ds_fields["title"]),
-                ("149", ds_fields["investigator"]),
-                ("154", cls.clean_d3_amount(ds_fields["funding_amount"])),
-                ("153", ds_fields["funding_funder"]),
-                ("284", ds_fields["funding_start"]),
-                ("285", ds_fields["funding_end"]),
-                ("156", ds_fields["contact_person"]),
-                ("155", ds_fields["stage_deadline"]),
+                (str(D3_FIELD_PROJEKT_TITEL), ds_fields["title"]),
+                (str(D3_FIELD_PROJEKTLEITUNG), ds_fields["investigator"]),
+                (str(D3_FIELD_FOERDERSUMME), cls.clean_d3_amount(ds_fields["funding_amount"])),
+                (str(D3_FIELD_FOERDERMITTELGEBER), ds_fields["funding_funder"]),
+                (str(D3_FIELD_PROJEKTSTART), ds_fields["funding_start"]),
+                (str(D3_FIELD_PROJEKTENDE), ds_fields["funding_end"]),
+                (str(D3_FIELD_ANSPRECHPERSON_ODER_OE), ds_fields["contact_person"]),
+                (str(D3_FIELD_FRIST_ODER_KENNZEICHEN), ds_fields["stage_deadline"]),
             ]
 
         for d3_key, ds_value in optional_fields:
@@ -507,7 +613,7 @@ class DSpaceToD3Mapper:
 
         return {
             "sourceId": f"/dms/r/{repo_id}/source",
-            "sourceCategory": "ADRIT",
+            "sourceCategory": D3_CATEGORY_AKTE,
             "sourceProperties": {
                 "properties": properties
             }
@@ -515,6 +621,10 @@ class DSpaceToD3Mapper:
 
     @classmethod
     def get_pdf_report_data(cls, dspace_item_details: dict) -> list:
+        """
+        DE: Erstellt die gruppierte Datenstruktur für den PDF-Generator (Meldebogen / Antragsanmeldung).
+        EN: Builds the grouped data structure for the PDF report generator (Meldebogen / Antragsanmeldung).
+        """
         ds = cls.extract_ds_fields(dspace_item_details)
         app_type = ds["app_type"]
         is_funding = (app_type == "FUNDING")
@@ -597,10 +707,10 @@ class DSpaceToD3Mapper:
                 faculty_value = ds["fak_i_unit"] or ds["org_unit"]
             elif app_type == "FACULTY_2":
                 faculty_label = "Fakultät II"
-                faculty_value = ds["org_unit"]
+                faculty_value = ds["fak_ii_unit"] or ds["org_unit"]
             else:
                 faculty_label = "Zentrale Einrichtung / Sonstige (OZ)"
-                faculty_value = ds["org_unit"]
+                faculty_value = ds["ou_unit"] or ds["org_unit"]
 
             return [
                 {

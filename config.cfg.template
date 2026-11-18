@@ -1,32 +1,158 @@
+# ==============================================================================
+# File Name:   config.cfg
+# Version:     1.5.1
+# Date:        2026-11-18
+# Author:      Oleh Riabtsev
+# Description: DE: Zentrale Konfigurationsdatei für den VeRO-Integrationsdienst.
+#                  Aktive Werte verweisen auf die TEST-Umgebung inkl. Test-Handles;
+#                  Produktionswerte (OIDC bot_token, Prod-URLs & Handles) sind
+#                  als auskommentierte Vorlage enthalten.
+#              EN: Centralized configuration file for VeRO Integration Service.
+#                  Active values point to the TEST environment including test
+#                  handles; production values (OIDC bot_token, prod URLs &
+#                  handles) are documented inline as commented templates.
+# ==============================================================================
+
 [DSPACE]
+# DE: Aktiver Testserver | EN: Active test server
 base_url = http://vero-test.uni-vechta.de/server/api
 bot_email = riabtsev.olehde@gmail.com
 bot_password = YOUR_PASSWORD_HERE
+# DE: Personal Access Token (JWT) für OIDC/Shibboleth (hat Vorrang vor bot_password)
+# EN: Personal Access Token (JWT) for OIDC/Shibboleth (overrides bot_password if set)
+bot_token = 
+
+# DE: Vorlage für Produktionsserver (bei Produktivsetzung einkommentieren)
+# EN: Production server template (uncomment when switching to production)
+# base_url = https://vero.uni-vechta.de/server/api
+# bot_email = vero-bot@uni-vechta.de
+# bot_password =
+# bot_token = YOUR_PROD_PERSONAL_ACCESS_TOKEN
+
+# DE: Pause (in Sekunden) zwischen DSpace-REST-API-Anfragen
+# EN: Delay (in seconds) between DSpace REST API requests
 request_delay = 1.0
 
+# DE: DSpace-CRIS-Metadatenfelder | EN: DSpace-CRIS metadata fields
+internal_id_field = oairecerif.internalid
+parent_application_fields = veroFU.application, dc.relation.project, oairecerif.fundingParent, cris.relation.project, oairecerif.funding.application
+funding_detection_fields = veroFU.application, oairecerif.funding.identifier
+
+# DE: Aktive Sammlungs-Handles auf dem TEST-Server (kommagetrennt)
+# EN: Active collection handles on the TEST server (comma-separated)
+handles_faculty_1 = 123456789/22
+handles_faculty_2 = 123456789/25
+handles_funding = 123456789/4
+handles_other = 123456789/26
+
+# DE: Vorlage Sammlungs-Handles für PRODUKTION (vero.uni-vechta.de)
+# EN: Collection handles template for PRODUCTION (vero.uni-vechta.de)
+# handles_faculty_1 = 123456789/69
+# handles_faculty_2 = 123456789/70
+# handles_funding = 123456789/48
+# handles_other = 123456789/68, 123456789/43
+
 [D3DMS]
+# DE: Aktiver d.3 DMS Testserver | EN: Active d.3 DMS test server
 url = https://ecm-apps-test.uni-vechta.de
-api_key = YOUR_API_KEY_HERE
+api_key = YOUR_D3_API_KEY_HERE
 repo_id = f1e1b294-5602-5d8e-8985-e6d0c944b113
+
+# DE: Vorlage für d.3 DMS Produktionsserver | EN: Production d.3 DMS server template
+# url = https://ecm-apps.uni-vechta.de
+# api_key = YOUR_PROD_D3_API_KEY
+# repo_id = f1e1b294-5602-5d8e-8985-e6d0c944b113
+
+category_akte = ADRIT
+category_document = DDRIT
 folder_application = 009
+folder_application_name = Antragsunterlagen / Meldebogen
 folder_funding = 002
+folder_funding_name = Bewilligung, Änderung, Bescheid
+doc_type_application = Meldebogen
+doc_type_funding = Funding
+# DE: Pause (in Sekunden) zwischen d.3 DMS API-Aufrufen
+# EN: Delay (in seconds) between d.3 DMS API calls
 request_delay = 1.5
 
-[PATHS]
-t_drive_dir = generated_pdf_meldebogen
+[D3_FIELDS]
+# DE: System- und benutzerdefinierte Feld-IDs in d.3 DMS
+# EN: System and custom property field IDs in d.3 DMS
+aktenzeichen = 1
+federfuehrende_oe = 2
+aktenplanzeichen = 4
+zda = 7
+aktentitel = 9
+betreff = 10
+vorgangszeichen = 12
+aussonderung = 14
+aufbewahrungsfrist = 34
+projekt_titel = 109
+projektleitung = 149
+dokumenttyp = 151
+foerdermittelgeber = 153
+foerdersumme = 154
+frist_oder_kennzeichen = 155
+ansprechperson_oder_oe = 156
+projektstart = 284
+projektende = 285
+fakultaet_einrichtung = 505
+vero_id = 514
+vero_status = 515
+finanzstelle = 517
+finanzstelle_uuid = c154bee5-7f4d-4437-bd1f-8420a368639b
+fonds_keywords = fonds, fond, kostenstelle, abrechnungselement, abrechnungselemente, pspelement, psp_element, psp-element, cost_center, costcenter
+
+[D3_STATUSES]
+# DE: Statuswerte in Feld 515 für Genehmigung (kommagetrennt)
+# EN: Status values in field 515 indicating approval (comma-separated)
+approval_statuses = praesidium_ja, kostenstelle_vergeben
+# DE: Statuswerte/Marker in Feld 515 für Ablehnung (kommagetrennt)
+# EN: Status values/markers in field 515 indicating rejection (comma-separated)
+rejection_statuses = vppf_abgelehnt, praesidium_nein, abgelehnt, verworfen, abbruch, kostenstelle_abgelehnt, nein, rejected
 
 [D3_DEFAULTS]
 zda = Nein
 aussonderung = B
 aufbewahrungsfrist = 120
 vero_status = Antrag_eingegangen
+aktenplan_prefix = 11.01
+
+[MAPPING]
+# DE: Organisationsmatrix für Akten in d.3 DMS | EN: Organizational matrix for d.3 DMS dossiers
+faculty_1_display = Application Faculty 1
+faculty_1_oe = Fakultät I
+faculty_1_unit = Fakultät I
+
+faculty_2_display = Application Faculty 2
+faculty_2_oe = Fakultät II
+faculty_2_unit = Fakultät II
+
+funding_display = Funding / Drittmittel
+funding_oe = Drittmittelverwaltung
+funding_unit = Referat für Forschung und Nachwuchsförderung
+
+other_display = Application Other
+other_oe = Drittmittelverwaltung
+other_unit = Zentrale Einrichtung / Sonstige
+
+[PDF_REPORT]
+institution_de = Universität Vechta
+institution_en = University of Vechta
+footer_application = VeRO — Referat Forschung, Nachwuchsförderung und Transfer / Antragsanmeldung
+footer_funding = VeRO — Drittmittelverwaltung / Projektanzeige (Meldebogen)
+
+[PATHS]
+t_drive_dir = /opt/vero-integration/generated_pdf_meldebogen
 
 [SETTINGS]
+# DE: Abfrageintervall in Sekunden (z. B. 60 = 1 Minute)
+# EN: Polling interval in seconds (e.g., 60 = 1 minute)
 poll_interval_seconds = 60
+# DE: Protokoll- und Ausgabesprache: de, en oder ru | EN: Log and output language: de, en, or ru
 language = de
 
 [LOGGING]
 log_dir = /opt/vero-integration/logs
 log_filename = vero_integration.log
 backup_count = 30
-

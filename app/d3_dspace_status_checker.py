@@ -1,32 +1,44 @@
 # ==============================================================================
-# Script Name: d3_dspace_status_checker.py
-# Version:     2.15.0
-# Date:        2026-11-02
+# File Name:   d3_dspace_status_checker.py
+# Version:     2.16.0
+# Date:        2026-11-18
 # Author:      Oleh Riabtsev / AI Assistant
-# Description: Helper module to search and check document status in d.3 DMS:
-#              - Preserves all legacy parsing logic, fallbacks, and validations.
-#              - Enhanced search_antrag_files_in_d3: accepts optional item_uuid
-#                to reliably locate documents matching either Aktenzeichen or UUID.
-#              - Enhanced get_details_from_d3_object: supports 'caption', Betreff
-#                property ID 10, and multivalueProperties extraction.
-#              - Robust extraction of status 515 (including 'VPPF_abgelehnt' and
-#                'Praesidium_Ja').
-#              - Dedicated extraction of 'Fonds' (formerly Kostenstelle, key 498).
-#              - Dedicated extraction of 'Finanzstelle' (field ID 517 /
-#                UUID c154bee5-7f4d-4437-bd1f-8420a368639b).
-#              - Strictly document-level extraction without parent Akte fallback.
+# Description: DE: Hilfsmodul zur Suche und Statusprüfung von Dokumenten in d.3 DMS.
+#                  Ordnercodes (/009, /002), Feld-IDs (515, 517, 12, 10) und
+#                  Schlüsselwörter für Fonds/Finanzstelle werden aus config.cfg geladen.
+#              EN: Helper module to search and inspect document status in d.3 DMS.
+#                  Folder codes (/009, /002), property IDs (515, 517, 12, 10),
+#                  and Fonds/Finanzstelle keywords are loaded from config.cfg.
 # ==============================================================================
 
 import json
 import logging
 import re
+import time
 import requests
 
 from d3_api_client import D3DMSClient
+from config_loader import (
+    D3_FOLDER_APPLICATION,
+    D3_FOLDER_FUNDING,
+    D3_REQUEST_DELAY,
+    D3_FIELD_AKTENZEICHEN,
+    D3_FIELD_BETREFF,
+    D3_FIELD_VORGANGSZEICHEN,
+    D3_FIELD_VERO_ID,
+    D3_FIELD_VERO_STATUS,
+    D3_FIELD_FINANZSTELLE,
+    D3_FIELD_FINANZSTELLE_UUID,
+    D3_FONDS_KEYWORDS,
+    D3_REJECTION_STATUSES,
+)
 
 
 def get_all_properties(data_dict: dict) -> list:
-    """Агрессивно собирает все свойства из разных структур d.3 JSON."""
+    """
+    DE: Sammelt alle Eigenschaften aus verschiedenen d.3-JSON-Strukturen.
+    EN: Aggregates all property entries across different d.3 JSON structures.
+    """
     props = []
     if isinstance(data_dict.get("properties"), list):
         props.extend(data_dict["properties"])
@@ -48,11 +60,13 @@ def get_all_properties(data_dict: dict) -> list:
 
 def extract_status_515_from_props(props: list) -> str:
     """
-    Извлекает значение статуса воркфлоу с приоритетом точного поля 515 (vero_status).
-    Игнорирует пустые значения и не прерывает поиск до нахождения заполненного статуса.
+    DE: Liest den Workflow-Status bevorzugt aus dem konfigurierten Feld vero_status (515).
+    EN: Extracts workflow status with priority on configured vero_status field (515).
     """
     if not props:
         return ""
+
+    target_status_id = str(D3_FIELD_VERO_STATUS).strip().lower()
 
     for p in props:
         if not isinstance(p, dict):
@@ -62,7 +76,7 @@ def extract_status_515_from_props(props: list) -> str:
         p_name = str(p.get("name", "")).strip().lower()
         p_key = str(p.get("key", "")).strip().lower()
 
-        if p_id == "515" or p_name in ["vero_status", "verostatus", "verostat"] or p_key == "515":
+        if p_id == target_status_id or p_name in ["vero_status", "verostatus", "verostat"] or p_key == target_status_id:
             val = p.get("value")
             if val is not None:
                 val_str = str(val).strip()
@@ -102,8 +116,8 @@ def extract_status_515_from_props(props: list) -> str:
 
 def is_valid_kostenstelle(val: str) -> bool:
     """
-    Проверяет, что строка является достоверным финансовым номером (Kostenstelle / Fonds / Finanzstelle),
-    а не UUID, маркером отказа или пустой заглушкой.
+    DE: Prüft, ob eine gültige Finanzkennung (Fonds / Finanzstelle) vorliegt und keine UUID oder Ablehnung.
+    EN: Validates that a string represents a valid financial identifier (Fonds / Finanzstelle), not a UUID or rejection marker.
     """
     if not val:
         return False
@@ -123,31 +137,30 @@ def is_valid_kostenstelle(val: str) -> bool:
 
 
 def is_explicit_rejection_value(val: str) -> bool:
-    """Проверяет, введено ли в финансовое поле явное значение отказа."""
+    """
+    DE: Prüft, ob im Finanzfeld ein expliziter Ablehnungswert eingetragen wurde.
+    EN: Checks whether a financial field contains an explicit rejection marker.
+    """
     if not val:
         return False
     val_clean = str(val).strip().lower()
-    return val_clean in {"n", "nein", "no", "abgelehnt", "verworfen", "abbruch", "keine"}
+    base_markers = {"n", "nein", "no", "abgelehnt", "verworfen", "abbruch", "keine"}
+    configured_markers = set(D3_REJECTION_STATUSES)
+    return val_clean in base_markers.union(configured_markers)
 
 
 def extract_kostenstelle_from_props(props: list) -> str:
     """
-    Извлекает значение Fonds / Kostenstelle (бывшее поле Kostenstelle, поле 498).
+    DE: Extrahiert Fonds / Kostenstelle anhand der in config.cfg definierten Schlüsselwörter.
+    EN: Extracts Fonds / Kostenstelle using keywords configured in config.cfg.
     """
     if not props:
         return ""
 
-    primary_keywords = [
-        "fonds",
-        "fond",
-        "kostenstelle",
-        "abrechnungselement",
-        "abrechnungselemente",
-        "pspelement",
-        "psp_element",
-        "psp-element",
-        "cost_center",
-        "costcenter"
+    primary_keywords = D3_FONDS_KEYWORDS or [
+        "fonds", "fond", "kostenstelle", "abrechnungselement",
+        "abrechnungselemente", "pspelement", "psp_element",
+        "psp-element", "cost_center", "costcenter"
     ]
 
     fallback_keys = {"aktentitel"}
@@ -210,16 +223,20 @@ def extract_kostenstelle_from_props(props: list) -> str:
 
 def extract_finanzstelle_from_props(props: list) -> str:
     """
-    Извлекает значение дополнительного поля 'Finanzstelle'
-    (Key: c154bee5-7f4d-4437-bd1f-8420a368639b / ID 517).
+    DE: Extrahiert das Feld 'Finanzstelle' anhand der konfigurierten Feld-ID (517) und UUID.
+    EN: Extracts the 'Finanzstelle' property using configured field ID (517) and UUID.
     """
     if not props:
         return ""
 
+    fin_id = str(D3_FIELD_FINANZSTELLE).strip().lower()
+    fin_uuid = str(D3_FIELD_FINANZSTELLE_UUID).strip().lower()
+    fin_uuid_compact = fin_uuid.replace("-", "")
+
     target_identifiers = {
-        "517",
-        "c154bee5-7f4d-4437-bd1f-8420a368639b",
-        "c154bee57f4d4437bd1f8420a368639b",
+        fin_id,
+        fin_uuid,
+        fin_uuid_compact,
         "finanzstelle",
         "financial_center"
     }
@@ -258,7 +275,10 @@ def extract_finanzstelle_from_props(props: list) -> str:
 
 
 def get_details_from_d3_object(d3_client: D3DMSClient, doc_id: str) -> dict:
-    """Точечный запрос свойств объекта d.3 со сбором полного контекста документа."""
+    """
+    DE: Gezielte Abfrage der Objekteigenschaften eines d.3-Dokuments.
+    EN: Targeted fetch of object properties and metadata for a d.3 document.
+    """
     base_url = str(d3_client.base_url).rstrip("/")
     url = f"{base_url}/dms/r/{d3_client.repo_id}/o2/{doc_id}"
     result = {
@@ -274,8 +294,13 @@ def get_details_from_d3_object(d3_client: D3DMSClient, doc_id: str) -> dict:
     }
 
     headers = getattr(d3_client, "headers", None) or getattr(d3_client, "_headers", {})
+    vorgang_id = str(D3_FIELD_VORGANGSZEICHEN).strip().lower()
+    az_id = str(D3_FIELD_AKTENZEICHEN).strip().lower()
+    betreff_id = str(D3_FIELD_BETREFF).strip().lower()
+    vero_field_id = str(D3_FIELD_VERO_ID).strip().lower()
 
     try:
+        time.sleep(D3_REQUEST_DELAY)
         resp = requests.get(url, headers=headers, timeout=10)
         if resp.status_code == 200:
             data = resp.json()
@@ -295,16 +320,16 @@ def get_details_from_d3_object(d3_client: D3DMSClient, doc_id: str) -> dict:
                 if not val_first:
                     continue
 
-                if p_id in ["12", "vorgangszeichen"] or p_key in ["vorgangszeichen"] or p_name in ["vorgangszeichen"]:
+                if p_id in [vorgang_id, "vorgangszeichen"] or p_key in [vorgang_id, "vorgangszeichen"] or p_name in ["vorgangszeichen"]:
                     result["vorgangszeichen"] = val_first
-                elif p_id in ["1", "10", "titel", "title", "betreff"] or p_key in ["titel", "title", "betreff"] or p_name in ["titel", "title", "betreff"]:
+                elif p_id in [az_id, betreff_id, "titel", "title", "betreff"] or p_key in [az_id, betreff_id, "titel", "title", "betreff"] or p_name in ["titel", "title", "betreff"]:
                     if not result["title"]:
                         result["title"] = val_first
                 elif p_id in ["dateiname", "filename"] or p_key in ["dateiname", "filename"] or p_name in ["dateiname", "filename"]:
                     if not result["filename"]:
                         result["filename"] = val_first
-                elif "vero" in p_id or "vero" in p_key or "vero" in p_name:
-                    if "id" in p_id or "id" in p_key or "id" in p_name:
+                elif p_id == vero_field_id or p_key == vero_field_id or ("vero" in p_id or "vero" in p_key or "vero" in p_name):
+                    if p_id == vero_field_id or p_key == vero_field_id or ("id" in p_id or "id" in p_key or "id" in p_name):
                         result["vero_id"] = val_first
 
             result["status_515"] = extract_status_515_from_props(props)
@@ -313,16 +338,20 @@ def get_details_from_d3_object(d3_client: D3DMSClient, doc_id: str) -> dict:
             result["kostenstelle"] = result["fonds"] or result["finanzstelle"]
 
     except Exception as e:
-        logging.debug(f"Ошибка получения деталей объекта {doc_id}: {e}")
+        logging.debug(
+            f"DE: Fehler beim Abrufen der Objektdetails {doc_id}: {e} | "
+            f"EN: Error retrieving object details {doc_id}: {e}"
+        )
 
     return result
 
 
 def search_antrag_files_in_d3(d3_client: D3DMSClient, aktenzeichen: str, akte_id: str = "", item_uuid: str = "") -> list:
     """
-    Ищет все документы внутри Акты с полной структурой метаданных.
-    Опрашивает как Aktenzeichen, так и item_uuid, чтобы гарантированно находить
-    все вложенные файлы (включая Meldebogen), исключая дубликаты.
+    DE: Sucht alle Dokumente innerhalb einer Akte anhand von Aktenzeichen und item_uuid
+        in den konfigurierten Vorgangsordnern (/009 und /002).
+    EN: Searches all documents inside a dossier by Aktenzeichen and item_uuid
+        across configured workflow folders (/009 and /002).
     """
     if (not aktenzeichen or aktenzeichen == "UNBEKANNT") and not item_uuid:
         return []
@@ -330,6 +359,9 @@ def search_antrag_files_in_d3(d3_client: D3DMSClient, aktenzeichen: str, akte_id
     base_url = str(d3_client.base_url).rstrip("/")
     url = f"{base_url}/dms/r/{d3_client.repo_id}/sr/"
     headers = getattr(d3_client, "headers", None) or getattr(d3_client, "_headers", {})
+
+    app_folder_suffix = f"/{str(D3_FOLDER_APPLICATION).strip()}"
+    fund_folder_suffix = f"/{str(D3_FOLDER_FUNDING).strip()}"
 
     search_queries = []
     if aktenzeichen and aktenzeichen != "UNBEKANNT":
@@ -344,6 +376,7 @@ def search_antrag_files_in_d3(d3_client: D3DMSClient, aktenzeichen: str, akte_id
         params = {"fulltext": query}
 
         try:
+            time.sleep(D3_REQUEST_DELAY)
             resp = requests.get(url, headers=headers, params=params, timeout=10)
 
             if resp.status_code == 200:
@@ -362,8 +395,8 @@ def search_antrag_files_in_d3(d3_client: D3DMSClient, aktenzeichen: str, akte_id
                     doc_info = get_details_from_d3_object(d3_client, doc_id)
 
                     if doc_info["vorgangszeichen"] and (
-                        doc_info["vorgangszeichen"].endswith("/009") or
-                        doc_info["vorgangszeichen"].endswith("/002")
+                        doc_info["vorgangszeichen"].endswith(app_folder_suffix) or
+                        doc_info["vorgangszeichen"].endswith(fund_folder_suffix)
                     ):
                         seen_ids.add(doc_id)
                         found_documents.append({
@@ -380,6 +413,9 @@ def search_antrag_files_in_d3(d3_client: D3DMSClient, aktenzeichen: str, akte_id
                         })
 
         except Exception as e:
-            logging.error(f"[-] Ошибка поиска файлов по запросу '{query}' в d.3 DMS: {str(e)}")
+            logging.error(
+                f"[-] DE: Fehler bei Dateisuche für '{query}' in d.3 DMS: {str(e)} | "
+                f"EN: Error searching files for '{query}' in d.3 DMS: {str(e)}"
+            )
 
     return found_documents

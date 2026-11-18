@@ -1,13 +1,14 @@
 # ==============================================================================
-# Script Name: dspace_pdf_generator.py
-# Version:     1.3.0
-# Date:        2026-09-07
+# File Name:   generate_pdf_report.py
+# Version:     1.4.0
+# Date:        2026-11-18
 # Author:      Oleh Riabtsev / AI Assistant
-# Description: PDF Meldebogen / Stammblatt Generator conforming strictly to
-#              University of Vechta Corporate Design Manual (v2023) and d.3 DMS rules.
-#              UPDATED: Set footer for Application to 'Referat Forschung,
-#              Nachwuchsförderung und Transfer' (RFNT) and Funding to
-#              'Drittmittelverwaltung' according to Christine Gröneweg's specifications.
+# Description: DE: PDF-Meldebogen- / Stammblatt-Generator gemäß Corporate Design
+#                  der Universität Vechta und d.3-DMS-Vorgaben. Kopf- und Fußzeilen
+#                  sowie Dokumenttypen werden aus config.cfg geladen.
+#              EN: PDF Meldebogen / Stammblatt Generator conforming strictly to
+#                  University of Vechta Corporate Design Manual and d.3 DMS rules.
+#                  Headers, footers, and document types are loaded from config.cfg.
 # ==============================================================================
 
 import html
@@ -20,25 +21,35 @@ from reportlab.lib.units import cm
 from reportlab.pdfgen import canvas
 from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
+from config_loader import (
+    PDF_INSTITUTION_DE,
+    PDF_INSTITUTION_EN,
+    PDF_FOOTER_APPLICATION,
+    PDF_FOOTER_FUNDING,
+    D3_DOC_TYPE_APPLICATION,
+)
+
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s [%(levelname)s] %(message)s'
 )
 
-# === ОФІЦІЙНА ПАЛІТРА UNIVERSITÄT VECHTA (HAUSFARBEN) ===
-COLOR_UNI_RED = colors.HexColor("#C10B25")         # CMYK 0/100/80/20 - Основний червоний акцент
-COLOR_UNI_BLACK = colors.HexColor("#000000")       # CMYK 0/0/0/100 - Основний текст
-COLOR_UNI_GRAY = colors.HexColor("#888888")        # CMYK 0/0/0/60 - Допоміжний сірий
-COLOR_UNI_LIGHT_GRAY = colors.HexColor("#EDEDED")  # CMYK 0/0/0/10 - Фон плашок і таблиць
+# === DE: OFFIZIELLE FARBPALETTE UNIVERSITÄT VECHTA | EN: OFFICIAL UNI VECHTA COLOR PALETTE ===
+COLOR_UNI_RED = colors.HexColor("#C10B25")         # CMYK 0/100/80/20
+COLOR_UNI_BLACK = colors.HexColor("#000000")       # CMYK 0/0/0/100
+COLOR_UNI_GRAY = colors.HexColor("#888888")        # CMYK 0/0/0/60
+COLOR_UNI_LIGHT_GRAY = colors.HexColor("#EDEDED")  # CMYK 0/0/0/10
 
 
 class NumberedCanvas(canvas.Canvas):
     """
-    Кастомний Canvas для двопрохідної нумерації сторінок ('Seite X von Y')
-    та оформлення верхніх/нижніх колонтитулів за гайдлайнами Uni Vechta.
+    DE: Benutzerdefinierter Canvas für zweistufige Seitennummerierung ('Seite X von Y')
+        sowie Kopf- und Fußzeilen gemäß Corporate Design der Universität Vechta.
+    EN: Custom Canvas for two-pass page numbering ('Seite X von Y') and header/footer
+        rendering following University of Vechta Corporate Design guidelines.
     """
 
-    custom_footer_left = "VeRO — Referat Forschung, Nachwuchsförderung und Transfer / Antragsanmeldung"
+    custom_footer_left = PDF_FOOTER_APPLICATION
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -57,25 +68,28 @@ class NumberedCanvas(canvas.Canvas):
         super().save()
 
     def draw_page_decorations(self, page_count):
+        """
+        DE: Zeichnet Kopfzeile (Universität Vechta) und Fußzeile mit Seitenzahl.
+        EN: Draws header (Universität Vechta) and footer with page numbering.
+        """
         self.saveState()
 
         page_width, page_height = A4
         margin = 1.5 * cm
 
-        # --- ВЕРХНІЙ КОЛОНТИТУЛ (HEADER) ---
+        # --- DE: KOPFZEILE | EN: HEADER ---
         self.setFont("Helvetica-Bold", 10)
         self.setFillColor(COLOR_UNI_RED)
-        self.drawString(margin, page_height - 1.2 * cm, "Universität Vechta")
+        self.drawString(margin, page_height - 1.2 * cm, PDF_INSTITUTION_DE)
 
         self.setFont("Helvetica-Oblique", 8)
         self.setFillColor(COLOR_UNI_GRAY)
-        self.drawString(margin + 3.3 * cm, page_height - 1.2 * cm, "University of Vechta")
+        self.drawString(margin + 3.3 * cm, page_height - 1.2 * cm, PDF_INSTITUTION_EN)
 
-        # --- НИЖНІЙ КОЛОНТИТУЛ (FOOTER) ---
+        # --- DE: FUSSZEILE | EN: FOOTER ---
         self.setFont("Helvetica", 8)
         self.setFillColor(COLOR_UNI_GRAY)
 
-        # Червона акцентна лінія над футером
         self.setStrokeColor(COLOR_UNI_RED)
         self.setLineWidth(1.0)
         self.line(margin, 1.3 * cm, page_width - margin, 1.3 * cm)
@@ -83,7 +97,7 @@ class NumberedCanvas(canvas.Canvas):
         footer_left = getattr(
             self,
             "custom_footer_left",
-            "VeRO — Referat Forschung, Nachwuchsförderung und Transfer / Antragsanmeldung"
+            PDF_FOOTER_APPLICATION
         )
         footer_right = f"Seite {self._pageNumber} von {page_count}"
 
@@ -94,11 +108,17 @@ class NumberedCanvas(canvas.Canvas):
 
 
 class VeROPDFGenerator:
-    """Модуль генерації PDF-документів (Meldebogen) за стандартом Uni Vechta."""
+    """
+    DE: Generator für offizielle PDF-Meldebögen nach Standard der Universität Vechta.
+    EN: Generator for official PDF Meldebogen reports following University of Vechta standards.
+    """
 
     @staticmethod
     def _format_cell_text(text: str) -> str:
-        """Екранування спецсимволів та форматування переносів рядків."""
+        """
+        DE: Maskiert HTML-Sonderzeichen und wandelt Zeilenumbrüche in <br/> um.
+        EN: Escapes special HTML characters and converts newlines into <br/>.
+        """
         if not text:
             return "-"
         escaped = html.escape(str(text))
@@ -114,26 +134,23 @@ class VeROPDFGenerator:
         is_funding: bool = None
     ) -> bool:
         """
-        Генерує офіційний PDF-файл Meldebogen за структурою груп з DSpaceToD3Mapper.
-        Автоматично встановлює заголовки та підписи підрозділів:
-        - Application: 'Antragsanmeldung' та 'Referat Forschung, Nachwuchsförderung und Transfer'
-        - Funding: 'Projektanzeige / Meldebogen' та 'Drittmittelverwaltung'
+        DE: Erzeugt das PDF-Dokument (Antragsanmeldung oder Projektanzeige/Meldebogen)
+            mit den in config.cfg hinterlegten Fußzeilen.
+        EN: Generates the PDF document (Antragsanmeldung or Projektanzeige/Meldebogen)
+            using footer texts configured in config.cfg.
         """
         try:
-            # Автоматичне визначення типу, якщо параметр is_funding не передано явно
             if is_funding is None:
                 first_group_name = pdf_groups_data[0].get("group_name", "") if pdf_groups_data else ""
                 is_funding = ("förderanzeige" in first_group_name.lower()) or ("funding" in first_group_name.lower())
 
-            # Динамічні заголовки для шапки та нижнього колонтитула
             if is_funding:
-                doc_heading = "Projektanzeige / Meldebogen"
-                footer_text = "VeRO — Drittmittelverwaltung / Projektanzeige (Meldebogen)"
+                doc_heading = f"Projektanzeige / {D3_DOC_TYPE_APPLICATION}"
+                footer_text = PDF_FOOTER_FUNDING
             else:
                 doc_heading = "Antragsanmeldung"
-                footer_text = "VeRO — Referat Forschung, Nachwuchsförderung und Transfer / Antragsanmeldung"
+                footer_text = PDF_FOOTER_APPLICATION
 
-            # Створення динамічного класу Canvas з відповідним колонтитулом
             class DynamicNumberedCanvas(NumberedCanvas):
                 custom_footer_left = footer_text
 
@@ -148,7 +165,6 @@ class VeROPDFGenerator:
 
             styles = getSampleStyleSheet()
 
-            # --- СТИЛІ СТИЛІЗАЦІЇ UNI VECHTA ---
             doc_title_style = ParagraphStyle(
                 'DocTitle',
                 parent=styles['Heading1'],
@@ -210,11 +226,10 @@ class VeROPDFGenerator:
 
             story = []
 
-            # --- 1. ШАПКА ДОКУМЕНТА ---
+            # --- DE: 1. DOKUMENTENKOPF | EN: 1. DOCUMENT HEADER ---
             story.append(Paragraph(doc_heading, doc_title_style))
 
-            # Формування Betreff
-            suffix = "Meldebogen" if is_funding else "Antragsanmeldung"
+            suffix = D3_DOC_TYPE_APPLICATION if is_funding else "Antragsanmeldung"
             betreff_text = f"Betreff: {title}/{suffix}" if title else f"Betreff: {suffix} ({vero_id})"
             story.append(Paragraph(html.escape(betreff_text), betreff_style))
 
@@ -226,7 +241,6 @@ class VeROPDFGenerator:
             )
             story.append(Paragraph(meta_text, meta_style))
 
-            # Червоний розділювач
             story.append(HRFlowable(
                 width="100%",
                 thickness=1.2,
@@ -235,8 +249,8 @@ class VeROPDFGenerator:
                 spaceAfter=6
             ))
 
-            # --- 2. РЕНДЕРИНГ ГРУП ТАБЛИЦІ ---
-            col_widths = [6.2 * cm, 11.8 * cm]  # Разом 18.0 см (Ширина A4 мінус відступи)
+            # --- DE: 2. TABELLENGRUPPEN | EN: 2. TABLE GROUPS ---
+            col_widths = [6.2 * cm, 11.8 * cm]
 
             for group in pdf_groups_data:
                 group_name = group.get("group_name", "")
@@ -257,10 +271,9 @@ class VeROPDFGenerator:
 
                     table_data.append([p_lbl, p_val])
 
-                # Базовий стиль таблиці за гайдлайнами Corporate Design
                 t_style = TableStyle([
                     ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-                    ('BACKGROUND', (0, 0), (0, -1), COLOR_UNI_LIGHT_GRAY),  # Світло-сіра плашка для назв полів
+                    ('BACKGROUND', (0, 0), (0, -1), COLOR_UNI_LIGHT_GRAY),
                     ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor("#D0D0D0")),
                     ('TOPPADDING', (0, 0), (-1, -1), 3.5),
                     ('BOTTOMPADDING', (0, 0), (-1, -1), 3.5),
@@ -268,7 +281,6 @@ class VeROPDFGenerator:
                     ('RIGHTPADDING', (0, 0), (-1, -1), 5),
                 ])
 
-                # Чергування фону правій колонці для зручності читання
                 for row_idx in range(len(table_data)):
                     if row_idx % 2 == 1:
                         t_style.add('BACKGROUND', (1, row_idx), (1, row_idx), colors.HexColor("#FAFAFA"))
@@ -277,17 +289,23 @@ class VeROPDFGenerator:
                 story.append(table)
                 story.append(Spacer(1, 4))
 
-            # Побудова PDF з динамічним канвасом
             doc.build(story, canvasmaker=DynamicNumberedCanvas)
-            logging.info(f"PDF {suffix} успішно згенеровано: {output_filepath}")
+            logging.info(
+                f"DE: PDF {suffix} erfolgreich generiert: {output_filepath} | "
+                f"EN: PDF {suffix} generated successfully: {output_filepath}"
+            )
             return True
 
         except Exception as e:
-            logging.error(f"Помилка під час генерації PDF: {str(e)}", exc_info=True)
+            logging.error(
+                f"DE: Fehler bei der PDF-Generierung: {str(e)} | "
+                f"EN: Error during PDF generation: {str(e)}",
+                exc_info=True
+            )
             return False
 
 
-# === ТЕСТОВИЙ ЗАПУСК ===
+# === DE: LOKALER SELBSTTEST | EN: LOCAL SELF-TEST ===
 if __name__ == "__main__":
     from dspace_to_d3_mapper import DSpaceToD3Mapper
 
@@ -311,7 +329,6 @@ if __name__ == "__main__":
         }
     }
 
-    # Складання структури та генерація файлу
     pdf_data = DSpaceToD3Mapper.get_pdf_report_data(sample_dspace_data)
     v_id = sample_dspace_data["item_info"]["uuid"]
     proj_title = sample_dspace_data["metadata"]["dc.title"][0]
