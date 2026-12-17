@@ -1,14 +1,18 @@
 # ==============================================================================
 # File Name:   d3_api_client.py
-# Version:     3.0.0
-# Date:        2026-11-18
+# Version:     3.1.0
+# Date:        2026-12-17
 # Author:      Oleh Riabtsev / AI Assistant
 # Description: DE: REST-API-Client für d.3 DMS (Universität Vechta).
 #                  Dokumentkategorien (DDRIT), Ordnercodes, Dokumenttypen,
 #                  Standardstatus und Feld-IDs werden aus config.cfg geladen.
+#                  (v3.1.0: Add get_object_property() and optional explicit
+#                  fakultaet_einrichtung (field 505) on PDF upload (/o2m).)
 #              EN: REST API Client for d.3 DMS (University of Vechta).
 #                  Document categories (DDRIT), folder codes, document types,
 #                  default status, and d.3 field IDs are loaded from config.cfg.
+#                  (v3.1.0: Added get_object_property() and optional explicit
+#                  fakultaet_einrichtung (field 505) on PDF upload (/o2m).)
 # ==============================================================================
 
 import logging
@@ -29,6 +33,7 @@ from config_loader import (
     D3_FIELD_BETREFF,
     D3_FIELD_VORGANGSZEICHEN,
     D3_FIELD_DOKUMENTTYP,
+    D3_FIELD_FAKULTAET_EINRICHTUNG,
     D3_FIELD_VERO_STATUS,
 )
 
@@ -177,6 +182,72 @@ class D3DMSClient:
         except Exception:
             return "UNBEKANNT"
 
+    def get_object_property(self, location_url: str, field_id: str,
+                            fallback_names: tuple = ()) -> str:
+        """
+        DE: Liest ein einzelnes Eigenschaftsfeld (z. B. Feld 505 / Fakultaet_Einrichtung)
+            aus einem bestehenden d.3-Objekt aus.
+        EN: Reads a single property value (e.g., field 505 / Fakultaet_Einrichtung)
+            from an existing d.3 object.
+        """
+        if not location_url or not field_id:
+            return ""
+
+        if "/o2m/" in location_url:
+            obj_id = location_url.split("/o2m/")[1].split("?")[0].strip("/")
+        else:
+            obj_id = location_url.split("?")[0].rstrip("/").split("/")[-1]
+
+        if not obj_id:
+            return ""
+
+        url = f"{self.base_url}/dms/r/{self.repo_id}/o2/{obj_id}"
+        target_id = str(field_id).strip().lower()
+        target_names = {str(n).strip().lower() for n in fallback_names if n}
+
+        try:
+            time.sleep(D3_REQUEST_DELAY)
+            response = requests.get(url, headers=self.headers, timeout=15)
+            if response.status_code != 200:
+                return ""
+
+            data = response.json()
+            props = []
+            for key in ("objectProperties", "objectproperties", "properties", "multivalueProperties"):
+                entries = data.get(key)
+                if isinstance(entries, list):
+                    props.extend(entries)
+
+            source_props = data.get("sourceProperties")
+            if isinstance(source_props, dict) and isinstance(source_props.get("properties"), list):
+                props.extend(source_props["properties"])
+
+            for p in props:
+                if not isinstance(p, dict):
+                    continue
+                p_id = str(p.get("id", "")).strip().lower()
+                p_key = str(p.get("key", "")).strip().lower()
+                p_name = str(p.get("name", "")).strip().lower()
+
+                if p_id == target_id or p_key == target_id or (target_names and p_name in target_names):
+                    val = p.get("value")
+                    if val is not None:
+                        val_str = str(val).strip()
+                        if val_str:
+                            return val_str
+                    vals = p.get("values")
+                    if isinstance(vals, list) and vals and vals[0] is not None:
+                        val_str = str(vals[0]).strip()
+                        if val_str:
+                            return val_str
+        except Exception as e:
+            logging.debug(
+                f"DE: Fehler beim Auslesen von Feld {field_id} ({obj_id}): {e} | "
+                f"EN: Error reading field {field_id} ({obj_id}): {e}"
+            )
+
+        return ""
+
     def check_document_exists(self, vorgangszeichen: str, akte_id: str = None) -> bool:
         """
         DE: Duplikatsprüfung für Dokumente (unter Ausschluss der übergeordneten Akte).
@@ -218,10 +289,12 @@ class D3DMSClient:
         return False
 
     def upload_pdf_document(self, pdf_filepath: str, aktenzeichen: str, project_title: str,
-                            folder_code: str = None) -> str:
+                            folder_code: str = None, fakultaet_einrichtung: str = "") -> str:
         """
         DE: 4. Zweistufiger PDF-Upload (DDRIT): Blob-Upload + JSON-Metadatenregistrierung.
+            Übergibt optional das Feld Fakultaet_Einrichtung (Feld-ID 505) direkt bei Ablage.
         EN: 4. Two-step PDF upload (DDRIT): Binary blob upload + JSON metadata registration.
+            Optionally sends Fakultaet_Einrichtung (field ID 505) explicitly on upload.
         """
         target_folder = str(folder_code or D3_FOLDER_APPLICATION).strip()
         filename = os.path.basename(pdf_filepath)
@@ -273,18 +346,36 @@ class D3DMSClient:
         # DE: SCHRITT 2: Registrierung der Dokument-Metadaten (/o2m)
         # EN: STEP 2: Document metadata registration (/o2m)
         # =====================================================================
+        properties = [
+            {"key": str(D3_FIELD_VORGANGSZEICHEN), "values": [vorgangszeichen]},
+            {"key": str(D3_FIELD_BETREFF), "values": [betreff]},
+            {"key": str(D3_FIELD_DOKUMENTTYP), "values": [doc_type]},
+            {"key": str(D3_FIELD_VERO_STATUS), "values": [DEFAULT_VERO_STATUS]},
+        ]
+
+        clean_fakultaet = str(fakultaet_einrichtung or "").strip()
+        if clean_fakultaet:
+            properties.append({
+                "key": str(D3_FIELD_FAKULTAET_EINRICHTUNG),
+                "values": [clean_fakultaet[:250]],
+            })
+            logging.info(
+                f"DE: Übergebe Feld {D3_FIELD_FAKULTAET_EINRICHTUNG} (Fakultaet_Einrichtung)='{clean_fakultaet[:250]}' | "
+                f"EN: Sending field {D3_FIELD_FAKULTAET_EINRICHTUNG} (Fakultaet_Einrichtung)='{clean_fakultaet[:250]}'"
+            )
+        else:
+            logging.info(
+                f"DE: Feld {D3_FIELD_FAKULTAET_EINRICHTUNG} (Fakultaet_Einrichtung) leer – wird bei /o2m ausgelassen | "
+                f"EN: Field {D3_FIELD_FAKULTAET_EINRICHTUNG} (Fakultaet_Einrichtung) empty – omitted from /o2m payload"
+            )
+
         payload = {
             "filename": filename,
             "sourceCategory": D3_CATEGORY_DOCUMENT,
             "sourceId": f"/dms/r/{self.repo_id}/source",
             "contentLocationUri": content_location_uri,
             "sourceProperties": {
-                "properties": [
-                    {"key": str(D3_FIELD_VORGANGSZEICHEN), "values": [vorgangszeichen]},
-                    {"key": str(D3_FIELD_BETREFF), "values": [betreff]},
-                    {"key": str(D3_FIELD_DOKUMENTTYP), "values": [doc_type]},
-                    {"key": str(D3_FIELD_VERO_STATUS), "values": [DEFAULT_VERO_STATUS]}
-                ]
+                "properties": properties
             }
         }
 

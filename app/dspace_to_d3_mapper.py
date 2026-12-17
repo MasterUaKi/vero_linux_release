@@ -1,15 +1,20 @@
 # ==============================================================================
 # File Name:   dspace_to_d3_mapper.py
-# Version:     3.6.0
-# Date:        2026-11-18
+# Version:     3.6.1
+# Date:        2026-12-17
 # Author:      Oleh Riabtsev / AI Assistant
 # Description: DE: Vollständiges Feld-Mapping-Modul von DSpace-CRIS (VeRO) nach
 #                  d.3 DMS und für die PDF-Meldebogen-Generierung. Alle Handles,
 #                  Kategorien, Feld-IDs und OE-Zuordnungen kommen aus config.cfg.
+#                  (v3.6.1: Fix Faculty II shadowing by Faculty I in fallback
+#                  detection; word-boundary regexes for Roman/Arabic numerals.)
 #              EN: Full field transformation module mapping DSpace-CRIS (VeRO)
 #                  metadata to d.3 DMS properties payload and PDF report schema.
 #                  All handles, categories, field IDs, and OU mappings are
 #                  loaded from config.cfg.
+#                  (v3.6.1: Fixed Faculty II shadowing by Faculty I in fallback
+#                  detection; added word-boundary regexes for Roman/Arabic
+#                  numerals and Fakultaet/Faculty variants.)
 # ==============================================================================
 
 import logging
@@ -109,12 +114,13 @@ class DSpaceToD3Mapper:
 
         val = str(raw_faculty).strip()
 
-        if re.search(r"Fakultät\s*(I\b|1\b)", val, re.IGNORECASE):
-            return "Fakultät I"
-        if re.search(r"Fakultät\s*(II\b|2\b)", val, re.IGNORECASE):
-            return "Fakultät II"
-        if re.search(r"Fakultät\s*(III\b|3\b)", val, re.IGNORECASE):
+        # Check descending order (III -> II -> I) with word boundaries to avoid substring collisions.
+        if re.search(r"(?:Fakultät|Fakultaet|Faculty)\s*(?:III|3)\b", val, re.IGNORECASE):
             return "Fakultät III"
+        if re.search(r"(?:Fakultät|Fakultaet|Faculty)\s*(?:II|2)\b", val, re.IGNORECASE):
+            return "Fakultät II"
+        if re.search(r"(?:Fakultät|Fakultaet|Faculty)\s*(?:I|1)\b", val, re.IGNORECASE):
+            return "Fakultät I"
 
         return val
 
@@ -382,14 +388,30 @@ class DSpaceToD3Mapper:
         org_unit = cls._extract_first(metadata, "vero.OrgUnit", "").lower()
         project_type = cls._extract_first(metadata, "veroAP.project.type", "").lower()
 
-        if "faculty 1" in collection_name or "fakultät 1" in collection_name or "fakultät i" in org_unit or fak_i:
-            return "FACULTY_1"
-        elif "faculty 2" in collection_name or "fakultät 2" in collection_name or "fakultät ii" in org_unit or fak_ii:
+        # Check Faculty II before Faculty I with word boundaries so "fakultät i"
+        # cannot shadow "fakultät ii", and support Roman/Arabic numerals and variants.
+        fak_ii_pattern = r"(?:fakultät|fakultaet|faculty)\s*(?:ii|2)\b"
+        fak_i_pattern = r"(?:fakultät|fakultaet|faculty)\s*(?:i|1)\b"
+
+        if re.search(fak_ii_pattern, collection_name, re.IGNORECASE):
             return "FACULTY_2"
-        elif "funding" in collection_name or "förderung" in collection_name or "funding" in project_type or "drittmittel" in title:
+        if re.search(fak_i_pattern, collection_name, re.IGNORECASE):
+            return "FACULTY_1"
+
+        if re.search(fak_ii_pattern, org_unit, re.IGNORECASE):
+            return "FACULTY_2"
+        if re.search(fak_i_pattern, org_unit, re.IGNORECASE):
+            return "FACULTY_1"
+
+        if fak_i:
+            return "FACULTY_1"
+        if fak_ii:
+            return "FACULTY_2"
+
+        if "funding" in collection_name or "förderung" in collection_name or "funding" in project_type or "drittmittel" in title:
             return "FUNDING"
-        else:
-            return "OTHER"
+
+        return "OTHER"
 
     @classmethod
     def extract_ds_fields(cls, dspace_item_details: dict, custom_status: str = None) -> dict:

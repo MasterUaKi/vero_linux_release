@@ -14,7 +14,6 @@
 # ==============================================================================
 
 [DSPACE]
-# DE: Aktiver Testserver | EN: Active test server
 base_url = http://vero-test.uni-vechta.de/server/api
 bot_email = riabtsev.olehde@gmail.com
 bot_password = YOUR_PASSWORD_HERE

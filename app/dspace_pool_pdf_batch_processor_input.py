@@ -1,16 +1,22 @@
 # ==============================================================================
 # File Name:   dspace_pool_pdf_batch_processor_input.py
-# Version:     4.23.0
-# Date:        2026-11-18
+# Version:     4.24.0
+# Date:        2026-12-17
 # Author:      Oleh Riabtsev / AI Assistant
 # Description: DE: Kontinuierlicher Hintergrunddienst (Daemon) für die Integration
 #                  zwischen DSpace-CRIS (VeRO) und d.3 DMS. Unterstützt OIDC-Token
 #                  (bot_token), konfigurierbare Statuslisten, Ordnernamen und
 #                  Metadatenfelder aus config.cfg.
+#                  (v4.24.0: Resolve and explicitly send Fakultaet_Einrichtung
+#                  (field 505) during PDF upload; for Funding (/002), read field
+#                  505 from the parent Akte first.)
 #              EN: Continuous Daemon Mode for DSpace-CRIS (VeRO) <-> d.3 DMS
 #                  integration. Supports OIDC Personal Access Token (bot_token),
 #                  configurable approval/rejection status lists, folder names,
 #                  and DSpace/d.3 metadata fields from config.cfg.
+#                  (v4.24.0: Added explicit Fakultaet_Einrichtung (field 505)
+#                  resolution on PDF upload; reads parent Akte first for Funding
+#                  (/002) to preserve faculty routing.)
 # ==============================================================================
 
 import json
@@ -36,6 +42,7 @@ from config_loader import (
     D3_FOLDER_APPLICATION_NAME,
     D3_FOLDER_FUNDING,
     D3_FOLDER_FUNDING_NAME,
+    D3_FIELD_FAKULTAET_EINRICHTUNG,
     D3_FIELD_VERO_STATUS,
     D3_APPROVAL_STATUSES,
     D3_REJECTION_STATUSES,
@@ -210,6 +217,55 @@ def get_akte_status_in_d3(d3_client: D3DMSClient, location_url: str) -> str:
         )
 
     return "UNBEKANNT"
+
+
+def resolve_fakultaet_einrichtung(
+    d3_client: D3DMSClient,
+    location_url: str,
+    wf_details: dict,
+    is_funding: bool,
+) -> str:
+    """
+    DE: Ermittelt den Wert für das d.3-Feld Fakultaet_Einrichtung (505) bei Dokumentablage.
+        Für Funding (/002) wird vorrangig die übergeordnete Akte ausgelesen, damit der
+        feste Standardwert aus [MAPPING] (funding_unit) keine Fakultät überschreibt.
+    EN: Resolves the value for d.3 field Fakultaet_Einrichtung (505) on document upload.
+        For Funding (/002), reads the parent Akte first so the static [MAPPING]
+        funding_unit default does not overwrite an existing faculty assignment.
+    """
+    metadata = wf_details.get("metadata", {}) if isinstance(wf_details, dict) else {}
+
+    if is_funding:
+        parent_val = d3_client.get_object_property(
+            location_url=location_url,
+            field_id=D3_FIELD_FAKULTAET_EINRICHTUNG,
+            fallback_names=("fakultaet_einrichtung",),
+        )
+        if parent_val:
+            return DSpaceToD3Mapper.clean_faculty_name(parent_val)
+
+        for meta_key in (
+            "cris.entity.faculty",
+            "veroAP.organizationUnit.FakI",
+            "veroAP.organizationUnit.FakII",
+            "vero.OrgUnit",
+        ):
+            raw_val = DSpaceToD3Mapper._extract_first(metadata, meta_key, "")
+            if raw_val:
+                return DSpaceToD3Mapper.clean_faculty_name(raw_val)
+
+        return ""
+
+    ds_fields = DSpaceToD3Mapper.extract_ds_fields(wf_details)
+    app_val = str(ds_fields.get("fakultaet_einrichtung", "")).strip()
+    if app_val:
+        return app_val
+
+    return d3_client.get_object_property(
+        location_url=location_url,
+        field_id=D3_FIELD_FAKULTAET_EINRICHTUNG,
+        fallback_names=("fakultaet_einrichtung",),
+    )
 
 
 def update_dspace_internal_ids(scanner: DSpacePoolScanner, item_uuid: str, id_values: list) -> bool:
@@ -591,13 +647,26 @@ def process_live_workflow():
                 akte_id = location_url.split("/")[-1].split("?")[0]
                 aktenzeichen = d3_client.get_aktenzeichen(location_url)
                 if aktenzeichen != "UNBEKANNT":
+                    fakultaet_val = resolve_fakultaet_einrichtung(
+                        d3_client=d3_client,
+                        location_url=location_url,
+                        wf_details=wf_details,
+                        is_funding=is_funding,
+                    )
+                    logging.info(
+                        f"🏛️ DE: Fakultaet_Einrichtung (Feld {D3_FIELD_FAKULTAET_EINRICHTUNG}) für Upload: "
+                        f"'{fakultaet_val or '<<leer/Akte-Vererbung>>'}' | "
+                        f"EN: Fakultaet_Einrichtung (field {D3_FIELD_FAKULTAET_EINRICHTUNG}) for upload: "
+                        f"'{fakultaet_val or '<<empty/Akte-inheritance>>'}'"
+                    )
                     logging.info(t("UPLOADING_PDF", entity_type=entity_type, aktenzeichen=aktenzeichen,
                                    folder_name=folder_name, folder_code=folder_code))
                     doc_location = d3_client.upload_pdf_document(
                         pdf_filepath=pdf_filepath,
                         aktenzeichen=aktenzeichen,
                         project_title=f"{project_title} [{vero_id}]",
-                        folder_code=folder_code
+                        folder_code=folder_code,
+                        fakultaet_einrichtung=fakultaet_val,
                     )
                     if doc_location:
                         upload_success = True
