@@ -1,20 +1,24 @@
 # ==============================================================================
 # File Name:   dspace_pool_pdf_batch_processor_input.py
-# Version:     4.24.0
+# Version:     4.24.1
 # Date:        2026-12-17
 # Author:      Oleh Riabtsev / AI Assistant
 # Description: DE: Kontinuierlicher Hintergrunddienst (Daemon) für die Integration
 #                  zwischen DSpace-CRIS (VeRO) und d.3 DMS. Unterstützt OIDC-Token
 #                  (bot_token), konfigurierbare Statuslisten, Ordnernamen und
 #                  Metadatenfelder aus config.cfg.
-#                  (v4.24.0: Resolve and explicitly send Fakultaet_Einrichtung
+#                  (v4.24.1: Restore /api suffix handling in build_dspace_url()
+#                  for servers without /server prefix such as vero-backend-demo.
+#                  v4.24.0: Resolve and explicitly send Fakultaet_Einrichtung
 #                  (field 505) during PDF upload; for Funding (/002), read field
 #                  505 from the parent Akte first.)
 #              EN: Continuous Daemon Mode for DSpace-CRIS (VeRO) <-> d.3 DMS
 #                  integration. Supports OIDC Personal Access Token (bot_token),
 #                  configurable approval/rejection status lists, folder names,
 #                  and DSpace/d.3 metadata fields from config.cfg.
-#                  (v4.24.0: Added explicit Fakultaet_Einrichtung (field 505)
+#                  (v4.24.1: Restored /api suffix handling in build_dspace_url()
+#                  for deployments without /server prefix like vero-backend-demo.
+#                  v4.24.0: Added explicit Fakultaet_Einrichtung (field 505)
 #                  resolution on PDF upload; reads parent Akte first for Funding
 #                  (/002) to preserve faculty routing.)
 # ==============================================================================
@@ -100,8 +104,8 @@ def setup_logging():
 
 def build_dspace_url(base_url: str, endpoint: str) -> str:
     """
-    DE: Erstellt eine gültige DSpace-REST-API-URL ohne doppeltes /server/api.
-    EN: Builds a valid DSpace REST API endpoint URL without duplicating /server/api.
+    DE: Erstellt eine gültige DSpace-REST-API-URL ohne doppeltes /server/api oder /api.
+    EN: Builds a valid DSpace REST API endpoint URL without duplicating /server/api or /api.
     """
     b = str(base_url).rstrip("/")
     ep = str(endpoint).strip("/")
@@ -113,6 +117,10 @@ def build_dspace_url(base_url: str, endpoint: str) -> str:
         elif ep == "server/api":
             ep = ""
         return f"{root}/{ep}" if ep else root
+    elif b.endswith("/api"):
+        if ep.startswith("api/"):
+            ep = ep[len("api/"):]
+        return f"{b}/{ep}" if ep else b
     elif "/server" in b:
         root = b[:b.find("/server") + len("/server")]
         if ep.startswith("server/"):
